@@ -4,12 +4,26 @@
 #[cfg(windows)]
 fn main() {
     use std::{
-        sync::{Arc, Mutex},
+        io::Read,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use airtandem_audio::{Hub, WavStream, windows};
     use airtandem_upnp::{Body, Metadata, Open, Relay};
+
+    /// Counts the bytes the speaker has read.
+    struct Counting<R>(R, Arc<AtomicU64>);
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.read(out)?;
+            self.1.fetch_add(count as u64, Ordering::Relaxed);
+            Ok(count)
+        }
+    }
 
     let mut args = std::env::args().skip(1);
     let speaker = args.next().expect("a speaker name");
@@ -31,10 +45,13 @@ fn main() {
     let capture = windows::Capture::start(source, hub.clone()).unwrap();
     let relay = Relay::start(renderer.address).unwrap();
     let peak = Arc::new(Mutex::new(0.0f32));
+    let sent = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&sent);
     let open_hub = hub.clone();
     let open: Open = Arc::new(move || {
         println!("the speaker asked for the stream");
-        Ok(Body { reader: Box::new(WavStream::new(open_hub.tap(0))), length: None })
+        let reader = Counting(WavStream::new(open_hub.tap(0)), Arc::clone(&counted));
+        Ok(Body { reader: Box::new(reader), length: None })
     });
     let url = relay.publish("audio/wav", "wav", open).unwrap();
     let meta = Metadata {
@@ -62,7 +79,13 @@ fn main() {
             relay.asked(&url)
         );
     }
-    let _ = renderer.stop();
+    // Only stop the speaker if it's still on our stream; someone may have taken it back.
+    match renderer.position() {
+        Ok(p) if !p.uri.is_empty() && p.uri != url => println!("the speaker moved on to {}, so it's left alone", p.uri),
+        _ => {
+            let _ = renderer.stop();
+        }
+    }
     drop(capture);
     println!("stopped");
 }

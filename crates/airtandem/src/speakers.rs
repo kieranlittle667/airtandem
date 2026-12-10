@@ -88,8 +88,13 @@ pub struct NetworkLink {
 }
 
 impl NetworkLink {
-    /// Tells the speaker to stop, then stops serving it.
+    /// Tells the speaker to stop, then stops serving it. A speaker that has moved on to
+    /// something else, such as AirPlay or its own app, is left alone.
     pub fn stop(self) {
+        if !is_ours(&self.renderer, &self.url) {
+            tracing::debug!(speaker = %self.renderer.name, "not stopping a speaker playing something else");
+            return;
+        }
         if let Err(error) = self.renderer.stop() {
             tracing::debug!(%error, "couldn't stop a speaker");
         }
@@ -103,6 +108,12 @@ impl Drop for NetworkLink {
             closer.close();
         }
     }
+}
+
+/// Whether the speaker's current track is our stream. If it can't say, it's assumed to be, since
+/// a speaker that is unsure is better stopped than left playing our silence.
+fn is_ours(renderer: &Renderer, url: &str) -> bool {
+    renderer.position().map_or(true, |p| p.uri.is_empty() || p.uri == url)
 }
 
 /// Whether a speaker is still playing the stream at `url`, rather than having stopped or been
