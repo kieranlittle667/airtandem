@@ -72,11 +72,12 @@ fn main() {
         let got = level.take(&mut buffer);
         let p = buffer[..got].iter().fold(0.0f32, |p, s| p.max(s.abs()));
         *peak.lock().unwrap() = p;
+        let ours = renderer.position().map(|p| p.uri == url);
         println!(
-            "{:>2}s: state {:?}, asked {}, source peak {p:.3}",
+            "{:>2}s: state {:?}, on our stream {ours:?}, {} KB read, source peak {p:.3}",
             started.elapsed().as_secs(),
             renderer.state(),
-            relay.asked(&url)
+            sent.load(Ordering::Relaxed) / 1024
         );
     }
     // Only stop the speaker if it's still on our stream; someone may have taken it back.
