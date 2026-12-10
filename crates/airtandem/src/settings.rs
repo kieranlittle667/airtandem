@@ -1,0 +1,90 @@
+//! What AirTandem remembers between runs, kept as JSON in its settings folder.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+const FILE: &str = "settings.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeakerSettings {
+    /// For speakers on this computer, from 0 to 100. Network speakers keep their own.
+    pub volume: u8,
+    /// How long to hold this speaker back, to line it up with slower ones.
+    pub delay_ms: u32,
+}
+
+impl Default for SpeakerSettings {
+    fn default() -> Self {
+        Self { volume: 100, delay_ms: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The chosen source: `system`, `app:<program name>` or `input:<device id>`.
+    pub source: String,
+    /// By speaker id.
+    pub speakers: BTreeMap<String, SpeakerSettings>,
+    pub window: Option<[i32; 4]>,
+    pub maximized: bool,
+}
+
+impl Settings {
+    /// The saved settings, or the defaults if there are none or they can't be read.
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join(FILE);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the settings couldn't be read, so the defaults are used");
+            // Kept, so a damaged file isn't simply lost.
+            let _ = fs::rename(&path, dir.join("settings.damaged.json"));
+            Self::default()
+        })
+    }
+
+    /// Saves through a temporary file, so a crash never leaves half a file.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let temporary = dir.join("settings.json.new");
+        fs::write(&temporary, text)?;
+        fs::rename(temporary, dir.join(FILE))
+    }
+
+    pub fn speaker(&self, id: &str) -> SpeakerSettings {
+        self.speakers.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn speaker_mut(&mut self, id: &str) -> &mut SpeakerSettings {
+        self.speakers.entry(id.to_owned()).or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("airtandem-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings { source: "app:Spotify".into(), ..Settings::default() };
+        settings.speaker_mut("uuid:abc").delay_ms = 250;
+        settings.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), settings);
+        fs::write(dir.join(FILE), "not json").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        assert!(dir.join("settings.damaged.json").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_speakers_get_the_defaults() {
+        let settings = Settings::default();
+        assert_eq!(settings.speaker("nothing"), SpeakerSettings { volume: 100, delay_ms: 0 });
+    }
+}

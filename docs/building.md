@@ -1,0 +1,45 @@
+# Building AirTandem
+
+AirTandem builds on Windows with the Rust MSVC toolchain.
+
+## Requirements
+
+Install these with winget:
+
+```powershell
+winget install --id Rustlang.Rustup -e
+winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install --id LLVM.LLVM -e
+winget install --id Kitware.CMake -e
+winget install --id Ninja-build.Ninja -e
+```
+
+LLVM provides libclang, which wxDragon uses to generate its bindings. CMake builds wxWidgets, which wxDragon downloads the first time you build.
+
+## Building
+
+```powershell
+cargo build --release
+```
+
+The first build takes a while because it compiles wxWidgets. The program is `target\release\airtandem.exe`, and the user guide is built beside it as `guide.html`.
+
+## Tests
+
+```powershell
+cargo test
+```
+
+The tests don't play anything or send audio to any speaker.
+
+Three manual checks are available:
+
+- `cargo run -p airtandem-audio --example probe` lists apps and devices, then captures all system audio for two seconds and prints how loud it was. Add an app's process ID to capture that app instead. Nothing is played or sent.
+- `cargo run -p airtandem-audio --example cable` plays a tone into VB-Audio Virtual Cable and captures it from the other end, if the cable is installed. Nobody hears it.
+- `cargo test -p airtandem-upnp --test discover -- --ignored --nocapture` lists the UPnP speakers on your network. Nothing is played.
+
+## Layout
+
+- `crates/airtandem`: the app and its window.
+- `crates/airtandem-audio`: capturing apps and devices with WASAPI, and sharing the audio out to speakers.
+- `crates/airtandem-upnp`: finding and controlling UPnP and DLNA speakers, and serving them audio.

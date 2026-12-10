@@ -1,0 +1,754 @@
+//! The main window: a source, the speakers, and the selected speaker's volume and delay.
+
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+use airtandem_audio::{
+    Hub,
+    windows::{self as audio, Capture, Direction, Source},
+};
+use airtandem_upnp::Renderer;
+use wx_utils::{menu_label, post_to_ui, window_geometry};
+use wxdragon::prelude::*;
+
+use crate::{
+    help,
+    settings::Settings,
+    speakers::{self, Kind, Link, Speaker, State as Power},
+};
+
+const ID_TOGGLE: i32 = 10_001;
+const ID_ALL_OFF: i32 = 10_002;
+const ID_VOLUME_UP: i32 = 10_003;
+const ID_VOLUME_DOWN: i32 = 10_004;
+const ID_SEARCH: i32 = 10_005;
+const ID_GUIDE: i32 = 10_006;
+const ID_FOLDER: i32 = 10_007;
+const ID_SOURCE: i32 = 10_008;
+
+const TICK_MS: i32 = 250;
+/// Ticks between checks that network speakers are still playing our stream.
+const CHECK_TICKS: u32 = 20;
+const SEARCH_SECONDS: u64 = 4;
+
+/// One entry in the source list.
+struct SourceEntry {
+    /// What is saved in the settings: `system`, `app:<name>` or `input:<device id>`.
+    key: String,
+    label: String,
+    source: Source,
+}
+
+pub struct State {
+    pub settings: Settings,
+    pub dir: PathBuf,
+    hub: Arc<Hub>,
+    capture: Option<Capture>,
+    sources: Vec<SourceEntry>,
+    speakers: Vec<Speaker>,
+    searching: bool,
+    ticks: u32,
+    /// Stopped before the window goes, since a tick for a destroyed window crashes.
+    timer: Option<Timer<Frame>>,
+}
+
+pub struct App {
+    pub frame: Frame,
+    source: Choice,
+    list: ListBox,
+    volume: Slider,
+    delay: SpinCtrl,
+    live: StaticText,
+    pub state: RefCell<State>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the window, if there is one.
+pub fn with_app(f: impl FnOnce(&Rc<App>)) {
+    // Cloned out so that nothing stays borrowed while `f` runs.
+    let app = APP.with_borrow(Clone::clone);
+    if let Some(app) = app {
+        f(&app);
+    }
+}
+
+fn menu_bar() -> MenuBar {
+    let file = Menu::builder().build();
+    file.append(ID_FOLDER, "Open settings folder", "", ItemKind::Normal);
+    file.append(ID_EXIT, &menu_label("Exit", "Alt+F4"), "", ItemKind::Normal);
+    let source = Menu::builder().build();
+    source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
+    let speakers = Menu::builder().build();
+    speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
+    speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
+    speakers.append(ID_VOLUME_UP, &menu_label("Volume up", "Ctrl+Up"), "", ItemKind::Normal);
+    speakers.append(ID_VOLUME_DOWN, &menu_label("Volume down", "Ctrl+Down"), "", ItemKind::Normal);
+    speakers.append(ID_SEARCH, &menu_label("Search for speakers and sources", "F5"), "", ItemKind::Normal);
+    let help = Menu::builder().build();
+    help.append(ID_GUIDE, &menu_label("User guide", "F1"), "", ItemKind::Normal);
+    help.append(ID_ABOUT, "About AirTandem", "", ItemKind::Normal);
+    MenuBar::builder()
+        .append(file, "&File")
+        .append(source, "S&ource")
+        .append(speakers, "&Speakers")
+        .append(help, "&Help")
+        .build()
+}
+
+impl App {
+    pub fn open(settings: Settings, dir: PathBuf) -> Rc<Self> {
+        let frame = Frame::builder().with_title("AirTandem").build();
+        window_geometry::apply_defaults(&frame, Size::new(640, 420), Size::new(400, 300));
+        frame.set_menu_bar(menu_bar());
+        frame.create_status_bar(1, 0, -1, "status");
+        let panel = Panel::builder(&frame).build();
+
+        let source_label = StaticText::builder(&panel).with_label("Source").build();
+        let source = Choice::builder(&panel).build();
+        source.set_name("Source");
+        let list_label = StaticText::builder(&panel).with_label("Speakers").build();
+        let list = ListBox::builder(&panel).build();
+        list.set_name("Speakers");
+        let volume_label = StaticText::builder(&panel).with_label("Volume").build();
+        let volume = Slider::builder(&panel)
+            .with_value(100)
+            .with_size(panel.from_dip(Size::new(180, -1)))
+            .with_natural_keys(true)
+            .build();
+        volume.set_name("Volume");
+        let delay_label = StaticText::builder(&panel).with_label("Delay in milliseconds").build();
+        let delay = SpinCtrl::builder(&panel).with_range(0, 5000).build();
+        delay.set_name("Delay in milliseconds");
+        let live = StaticText::builder(&panel).with_label("").build();
+        live_region::set_live_region(&live);
+
+        let gap = panel.from_dip_int(6);
+        let controls = BoxSizer::builder(Orientation::Horizontal).build();
+        controls.add(&volume_label, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, gap);
+        controls.add(&volume, 0, SizerFlag::Right, gap * 2);
+        controls.add(&delay_label, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, gap);
+        controls.add(&delay, 0, SizerFlag::Right, gap);
+        controls.add(&live, 1, SizerFlag::Expand, 0);
+        let all = BoxSizer::builder(Orientation::Vertical).build();
+        all.add(&source_label, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, gap);
+        all.add(&source, 0, SizerFlag::Expand | SizerFlag::All, gap);
+        all.add(&list_label, 0, SizerFlag::Left | SizerFlag::Right, gap);
+        all.add(&list, 1, SizerFlag::Expand | SizerFlag::All, gap);
+        all.add_sizer(&controls, 0, SizerFlag::Expand | SizerFlag::All, gap);
+        panel.set_sizer(all, true);
+
+        let saved = settings.window;
+        let maximized = settings.maximized;
+        let app = Rc::new(Self {
+            frame,
+            source,
+            list,
+            volume,
+            delay,
+            live,
+            state: RefCell::new(State {
+                settings,
+                dir,
+                hub: Hub::new(),
+                capture: None,
+                sources: Vec::new(),
+                speakers: Vec::new(),
+                searching: false,
+                ticks: 0,
+                timer: None,
+            }),
+        });
+        APP.with_borrow_mut(|slot| *slot = Some(Rc::clone(&app)));
+        app.bind();
+        window_geometry::restore(
+            &app.frame,
+            window_geometry::WindowGeometry { rect: saved.map(|[x, y, w, h]| Rect::new(x, y, w, h)), maximized },
+        );
+        app.frame.show(true);
+        app.refresh_sources();
+        app.list.set_focus();
+        app
+    }
+
+    fn bind(&self) {
+        self.frame.on_menu_selected(|event| {
+            let id = event.get_id();
+            with_app(|app| app.command(id));
+        });
+        self.frame.on_close(|event| {
+            with_app(|app| app.closing());
+            event.skip(true);
+        });
+        self.source.on_selection_changed(|_| with_app(|app| app.source_chosen()));
+        self.list.on_selection_changed(|_| with_app(|app| app.show_selected()));
+        self.list.on_item_double_clicked(|_| with_app(|app| app.toggle_selected()));
+        self.list.bind_internal(EventType::KEY_DOWN, |event| {
+            let data = WindowEventData::new(event);
+            let WindowEventData::Keyboard(key) = &data else {
+                return;
+            };
+            let code = key.get_key_code().unwrap_or(0);
+            let plain = !key.control_down() && !key.alt_down() && !key.shift_down();
+            let toggle = plain && (code == WXK_SPACE || code == WXK_RETURN || code == WXK_NUMPAD_ENTER);
+            if toggle {
+                with_app(|app| app.toggle_selected());
+            }
+            data.skip(!toggle);
+        });
+        self.volume.on_slider(|_| {
+            with_app(|app| {
+                // The screen reader reads the slider, so nothing more is said.
+                let value = u8::try_from(app.volume.value().clamp(0, 100)).unwrap_or(0);
+                app.set_volume(value);
+            });
+        });
+        self.delay.on_value_changed(|_| with_app(|app| app.delay_changed()));
+    }
+
+    /// Starts the timer that sends volumes and checks on speakers. Closing the window stops it.
+    pub fn start_timer(&self) {
+        let timer = Timer::new(&self.frame);
+        timer.on_tick(|_| with_app(|app| app.tick()));
+        timer.start(TICK_MS, false);
+        self.state.borrow_mut().timer = Some(timer);
+    }
+
+    fn command(&self, id: i32) {
+        match id {
+            ID_EXIT => {
+                self.frame.close(false);
+            }
+            ID_ABOUT => help::about(self),
+            ID_GUIDE => help::show_guide(self),
+            ID_FOLDER => help::open_folder(self),
+            ID_SOURCE => self.source.set_focus(),
+            ID_TOGGLE => self.toggle_selected(),
+            ID_ALL_OFF => self.all_off(),
+            ID_VOLUME_UP => self.nudge_volume(5),
+            ID_VOLUME_DOWN => self.nudge_volume(-5),
+            ID_SEARCH => {
+                self.refresh_sources();
+                self.search();
+            }
+            _ => {}
+        }
+    }
+
+    /// Speaks a message and leaves it in the status bar.
+    pub fn say(&self, message: &str) {
+        self.frame.set_status_text(message, 0);
+        live_region::announce(self.live, message);
+    }
+
+    /// An error the user must see.
+    pub fn alert(&self, message: &str) {
+        self.frame.set_status_text(message, 0);
+        MessageDialog::builder(&self.frame, message, "AirTandem")
+            .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
+            .build()
+            .show_modal();
+    }
+
+    // Sources.
+
+    fn refresh_sources(&self) {
+        let mut entries =
+            vec![SourceEntry { key: "system".into(), label: "All system audio".into(), source: Source::System }];
+        match audio::apps() {
+            Ok(apps) => {
+                for app in apps {
+                    let label = if app.playing { format!("{}, playing", app.name) } else { app.name.clone() };
+                    // An app that runs several processes is listed once, for its playing one.
+                    let key = format!("app:{}", app.name);
+                    if entries.iter().any(|e| e.key == key) {
+                        continue;
+                    }
+                    entries.push(SourceEntry { key, label, source: Source::App { pid: app.pid } });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "couldn't list apps"),
+        }
+        for device in audio::devices(Direction::Input).unwrap_or_default() {
+            entries.push(SourceEntry {
+                key: format!("input:{}", device.id),
+                label: format!("Input: {}", device.name),
+                source: Source::Input { device: Some(device.id) },
+            });
+        }
+        let saved = self.state.borrow().settings.source.clone();
+        let chosen = entries.iter().position(|e| e.key == saved).unwrap_or(0);
+        self.source.clear();
+        for entry in &entries {
+            self.source.append(&entry.label);
+        }
+        self.source.set_selection(chosen as u32);
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let before = state.sources.iter().find(|e| e.key == state.settings.source).map(|e| e.source.clone());
+            state.sources = entries;
+            before != Some(state.sources[chosen].source.clone())
+        };
+        if changed {
+            self.restart_capture();
+        }
+    }
+
+    fn chosen_source(&self) -> Option<(String, Source)> {
+        let index = self.source.get_selection()? as usize;
+        let state = self.state.borrow();
+        state.sources.get(index).map(|e| (e.label.clone(), e.source.clone()))
+    }
+
+    fn source_chosen(&self) {
+        let Some(index) = self.source.get_selection() else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            let Some(key) = state.sources.get(index as usize).map(|e| e.key.clone()) else { return };
+            state.settings.source = key;
+        }
+        self.save_settings();
+        self.restart_capture();
+    }
+
+    /// Captures the chosen source while any speaker is on, and nothing otherwise.
+    fn restart_capture(&self) {
+        let any_on = self.state.borrow().speakers.iter().any(Speaker::is_on);
+        let old = self.state.borrow_mut().capture.take();
+        drop(old);
+        if any_on {
+            self.ensure_capture();
+        }
+    }
+
+    /// Starts capturing if nothing is. Returns whether a capture is running.
+    fn ensure_capture(&self) -> bool {
+        if self.state.borrow().capture.is_some() {
+            return true;
+        }
+        let Some((label, source)) = self.chosen_source() else { return false };
+        let hub = Arc::clone(&self.state.borrow().hub);
+        match Capture::start(source, hub) {
+            Ok(capture) => {
+                self.state.borrow_mut().capture = Some(capture);
+                true
+            }
+            Err(error) => {
+                self.alert(&format!("Couldn't capture {label}: {error}"));
+                false
+            }
+        }
+    }
+
+    fn stop_capture_if_idle(&self) {
+        let idle = !self.state.borrow().speakers.iter().any(Speaker::is_on);
+        if idle {
+            let capture = self.state.borrow_mut().capture.take();
+            drop(capture);
+        }
+    }
+
+    // Speakers.
+
+    pub fn search(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.searching {
+                return;
+            }
+            state.searching = true;
+        }
+        self.frame.set_status_text("Searching for speakers", 0);
+        let started = thread::Builder::new().name("search".into()).spawn(|| {
+            // This computer's devices are listed at once; network speakers can take a while.
+            let local = audio::devices(Direction::Output).unwrap_or_default();
+            post_to_ui(move || with_app(|app| app.found(None, local)));
+            let network = airtandem_upnp::discover(Duration::from_secs(SEARCH_SECONDS));
+            post_to_ui(move || with_app(|app| app.found(Some(network), Vec::new())));
+        });
+        if started.is_err() {
+            self.state.borrow_mut().searching = false;
+        }
+    }
+
+    /// Takes in the speakers a search found: this computer's devices, or the network's.
+    fn found(&self, network: Option<Vec<Renderer>>, local: Vec<audio::Device>) {
+        let finished = network.is_some();
+        let count = {
+            let mut state = self.state.borrow_mut();
+            let is_local = |s: &Speaker| matches!(s.kind, Kind::Local(_));
+            let fresh: Vec<Speaker> = match network {
+                Some(network) => network.into_iter().map(Speaker::network).collect(),
+                None => local.into_iter().map(Speaker::local).collect(),
+            };
+            // Speakers of the other kind are left alone, and ones in use stay even if they didn't
+            // answer this time.
+            let mut kept: Vec<Speaker> = std::mem::take(&mut state.speakers)
+                .into_iter()
+                .filter(|s| s.is_on() || is_local(s) == finished)
+                .collect();
+            for speaker in fresh {
+                if !kept.iter().any(|k| k.id == speaker.id) {
+                    kept.push(speaker);
+                }
+            }
+            kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            state.speakers = kept;
+            if finished {
+                state.searching = false;
+            }
+            state.speakers.len()
+        };
+        self.refresh_rows();
+        if finished {
+            let noun = if count == 1 { "speaker" } else { "speakers" };
+            self.say(&format!("Found {count} {noun}."));
+        } else {
+            self.frame.set_status_text("Searching for network speakers", 0);
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<String> {
+        let state = self.state.borrow();
+        let speaker = state.speakers.get(index)?;
+        Some(speaker.row(state.settings.speaker(&speaker.id).volume))
+    }
+
+    fn refresh_rows(&self) {
+        let selected_id = self.selected_id();
+        let rows: Vec<String> = (0..self.state.borrow().speakers.len()).filter_map(|i| self.row(i)).collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        self.list.set_items(&refs);
+        let index = selected_id.and_then(|id| self.index_of(&id)).unwrap_or(0);
+        if !rows.is_empty() {
+            self.list.set_selection(index as u32, true);
+        }
+        self.show_selected();
+    }
+
+    /// Rewrites one row in place, which a screen reader doesn't announce as a new list.
+    fn refresh_row(&self, index: usize) {
+        if let Some(row) = self.row(index) {
+            self.list.set_string(index as u32, &row);
+        }
+    }
+
+    fn selected(&self) -> Option<usize> {
+        let index = self.list.get_selection()? as usize;
+        (index < self.state.borrow().speakers.len()).then_some(index)
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        let index = self.selected()?;
+        self.state.borrow().speakers.get(index).map(|s| s.id.clone())
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.state.borrow().speakers.iter().position(|s| s.id == id)
+    }
+
+    /// Shows the selected speaker's volume and delay.
+    fn show_selected(&self) {
+        let Some(index) = self.selected() else { return };
+        let state = self.state.borrow();
+        let speaker = &state.speakers[index];
+        let saved = state.settings.speaker(&speaker.id);
+        let volume = match speaker.kind {
+            Kind::Local(_) => Some(saved.volume),
+            Kind::Network(_) => speaker.volume,
+        };
+        self.volume.enable(volume.is_some());
+        if let Some(volume) = volume {
+            self.volume.set_value(i32::from(volume));
+        }
+        self.delay.set_value(i32::try_from(saved.delay_ms).unwrap_or(0));
+    }
+
+    fn toggle_selected(&self) {
+        let Some(index) = self.selected() else {
+            self.say("No speaker is selected.");
+            return;
+        };
+        if self.state.borrow().speakers[index].is_on() {
+            self.turn_off(index);
+        } else {
+            self.turn_on(index);
+        }
+    }
+
+    fn turn_on(&self, index: usize) {
+        if !self.ensure_capture() {
+            return;
+        }
+        let (id, name, kind, saved) = {
+            let state = self.state.borrow();
+            let speaker = &state.speakers[index];
+            (speaker.id.clone(), speaker.name.clone(), speaker.kind.clone(), state.settings.speaker(&speaker.id))
+        };
+        let hub = Arc::clone(&self.state.borrow().hub);
+        match kind {
+            Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, saved.delay_ms) {
+                Ok(link) => {
+                    self.state.borrow_mut().speakers[index].state = Power::On(link);
+                    self.refresh_row(index);
+                    self.say(&format!("{name} on."));
+                }
+                Err(error) => {
+                    self.stop_capture_if_idle();
+                    self.alert(&format!("Couldn't play to {name}: {error}"));
+                }
+            },
+            Kind::Network(renderer) => {
+                self.state.borrow_mut().speakers[index].state = Power::Connecting;
+                self.refresh_row(index);
+                self.say(&format!("Connecting to {name}."));
+                let title = self.chosen_source().map_or_else(|| "AirTandem".to_owned(), |(label, _)| label);
+                let title = title.trim_end_matches(", playing").to_owned();
+                let started = thread::Builder::new().name("connect".into()).spawn(move || {
+                    let result = speakers::connect_network(*renderer, hub, saved.delay_ms, &title);
+                    post_to_ui(move || with_app(|app| app.connected(&id, result)));
+                });
+                if started.is_err() {
+                    self.state.borrow_mut().speakers[index].state = Power::Off;
+                    self.refresh_row(index);
+                }
+            }
+        }
+    }
+
+    fn connected(&self, id: &str, result: Result<(speakers::NetworkLink, Option<u8>), String>) {
+        let Some(index) = self.index_of(id) else {
+            if let Ok((link, _)) = result {
+                stop_in_background(link);
+            }
+            return;
+        };
+        let name = self.state.borrow().speakers[index].name.clone();
+        let still_wanted = matches!(self.state.borrow().speakers[index].state, Power::Connecting);
+        match result {
+            Ok((link, _)) if !still_wanted => stop_in_background(link),
+            Ok((link, volume)) => {
+                {
+                    let mut state = self.state.borrow_mut();
+                    let speaker = &mut state.speakers[index];
+                    speaker.state = Power::On(Link::Network(Box::new(link)));
+                    speaker.volume = volume;
+                }
+                self.refresh_row(index);
+                if self.selected() == Some(index) {
+                    self.show_selected();
+                }
+                self.say(&format!("{name} on."));
+            }
+            Err(error) => {
+                self.state.borrow_mut().speakers[index].state = Power::Off;
+                self.refresh_row(index);
+                self.stop_capture_if_idle();
+                self.say(&format!("Couldn't connect to {name}: {error}"));
+            }
+        }
+    }
+
+    fn turn_off(&self, index: usize) {
+        let (name, old) = {
+            let mut state = self.state.borrow_mut();
+            let speaker = &mut state.speakers[index];
+            (speaker.name.clone(), std::mem::replace(&mut speaker.state, Power::Off))
+        };
+        if let Power::On(Link::Network(link)) = old {
+            stop_in_background(*link);
+        }
+        self.refresh_row(index);
+        self.stop_capture_if_idle();
+        self.say(&format!("{name} off."));
+    }
+
+    fn all_off(&self) {
+        let on: Vec<usize> =
+            self.state.borrow().speakers.iter().enumerate().filter(|(_, s)| s.is_on()).map(|(i, _)| i).collect();
+        if on.is_empty() {
+            self.say("No speakers are on.");
+            return;
+        }
+        for index in on {
+            let old = std::mem::replace(&mut self.state.borrow_mut().speakers[index].state, Power::Off);
+            if let Power::On(Link::Network(link)) = old {
+                stop_in_background(*link);
+            }
+            self.refresh_row(index);
+        }
+        self.stop_capture_if_idle();
+        self.say("All speakers off.");
+    }
+
+    fn set_volume(&self, volume: u8) {
+        let Some(index) = self.selected() else { return };
+        {
+            let mut state = self.state.borrow_mut();
+            let id = state.speakers[index].id.clone();
+            let is_local = matches!(state.speakers[index].kind, Kind::Local(_));
+            if is_local {
+                state.settings.speaker_mut(&id).volume = volume;
+                if let Power::On(Link::Local { gain, .. }) = &state.speakers[index].state {
+                    gain.set(f32::from(volume) / 100.0);
+                }
+            } else {
+                let speaker = &mut state.speakers[index];
+                speaker.volume = Some(volume);
+                speaker.pending_volume = Some(volume);
+            }
+        }
+        self.refresh_row(index);
+    }
+
+    fn nudge_volume(&self, step: i32) {
+        if !self.volume.is_enabled() {
+            self.say("This speaker's volume isn't known yet.");
+            return;
+        }
+        let value = (self.volume.value() + step).clamp(0, 100);
+        self.volume.set_value(value);
+        self.set_volume(u8::try_from(value).unwrap_or(0));
+        self.say(&format!("Volume {value}"));
+    }
+
+    fn delay_changed(&self) {
+        let Some(index) = self.selected() else { return };
+        let delay = u32::try_from(self.delay.value().max(0)).unwrap_or(0);
+        let on = {
+            let mut state = self.state.borrow_mut();
+            let id = state.speakers[index].id.clone();
+            state.settings.speaker_mut(&id).delay_ms = delay;
+            state.speakers[index].is_on()
+        };
+        self.save_settings();
+        if on {
+            self.frame.set_status_text("The new delay applies the next time this speaker is turned on.", 0);
+        }
+    }
+
+    fn tick(&self) {
+        self.send_volumes();
+        let check = {
+            let mut state = self.state.borrow_mut();
+            state.ticks = state.ticks.wrapping_add(1);
+            state.ticks.is_multiple_of(CHECK_TICKS)
+        };
+        if check {
+            self.check_speakers();
+        }
+    }
+
+    /// Sends the latest volume to each network speaker, one request at a time.
+    fn send_volumes(&self) {
+        let mut state = self.state.borrow_mut();
+        for speaker in &mut state.speakers {
+            if speaker.sending_volume {
+                continue;
+            }
+            let (Some(volume), Power::On(Link::Network(link))) = (speaker.pending_volume, &speaker.state) else {
+                continue;
+            };
+            speaker.pending_volume = None;
+            speaker.sending_volume = true;
+            let renderer = link.renderer.clone();
+            let id = speaker.id.clone();
+            let _ = thread::Builder::new().name("volume".into()).spawn(move || {
+                if let Err(error) = renderer.set_volume(volume) {
+                    tracing::debug!(%error, "couldn't set a speaker's volume");
+                }
+                post_to_ui(move || {
+                    with_app(|app| {
+                        if let Some(index) = app.index_of(&id) {
+                            app.state.borrow_mut().speakers[index].sending_volume = false;
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    /// Notices network speakers that stopped, or that someone gave something else to play.
+    fn check_speakers(&self) {
+        let state = self.state.borrow();
+        for speaker in &state.speakers {
+            let Power::On(Link::Network(link)) = &speaker.state else { continue };
+            let (renderer, url, id) = (link.renderer.clone(), link.url.clone(), speaker.id.clone());
+            let _ = thread::Builder::new().name("check".into()).spawn(move || {
+                if speakers::still_ours(&renderer, &url) == Some(false) {
+                    post_to_ui(move || with_app(|app| app.lost(&id, &url)));
+                }
+            });
+        }
+    }
+
+    fn lost(&self, id: &str, url: &str) {
+        let Some(index) = self.index_of(id) else { return };
+        let ours = matches!(&self.state.borrow().speakers[index].state, Power::On(Link::Network(l)) if l.url == url);
+        if !ours {
+            return;
+        }
+        let name = self.state.borrow().speakers[index].name.clone();
+        // The speaker has moved on, so it isn't told to stop.
+        let old = std::mem::replace(&mut self.state.borrow_mut().speakers[index].state, Power::Off);
+        drop(old);
+        self.refresh_row(index);
+        self.stop_capture_if_idle();
+        self.say(&format!("{name} stopped playing, so it's off."));
+    }
+
+    pub fn save_settings(&self) {
+        let state = self.state.borrow();
+        if let Err(error) = state.settings.save(&state.dir) {
+            tracing::warn!(%error, "couldn't save the settings");
+        }
+    }
+
+    fn closing(&self) {
+        // Nothing queued for the UI thread may touch the window from here on.
+        let timer = self.state.borrow_mut().timer.take();
+        drop(timer);
+        APP.with_borrow_mut(|slot| *slot = None);
+        let geometry = window_geometry::capture(&self.frame);
+        let links: Vec<speakers::NetworkLink> = {
+            let mut state = self.state.borrow_mut();
+            state.settings.window = geometry.rect.map(|r| [r.x, r.y, r.width, r.height]);
+            state.settings.maximized = geometry.maximized;
+            state.capture = None;
+            std::mem::take(&mut state.speakers)
+                .into_iter()
+                .filter_map(|s| match s.state {
+                    Power::On(Link::Network(link)) => Some(*link),
+                    _ => None,
+                })
+                .collect()
+        };
+        self.save_settings();
+        // Tell network speakers to stop, but never hold up closing for long.
+        if !links.is_empty() {
+            let (done, wait) = mpsc::channel();
+            let started = thread::Builder::new().name("stop".into()).spawn(move || {
+                let stops: Vec<_> = links.into_iter().map(|link| thread::spawn(move || link.stop())).collect();
+                for stop in stops {
+                    let _ = stop.join();
+                }
+                let _ = done.send(());
+            });
+            if started.is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+            }
+        }
+    }
+}
+
+fn stop_in_background(link: speakers::NetworkLink) {
+    let _ = thread::Builder::new().name("stop".into()).spawn(move || link.stop());
+}
