@@ -28,3 +28,6 @@ windows = { version = "0.62", features = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+airtandem-upnp.workspace = true

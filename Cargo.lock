@@ -38,6 +38,7 @@ dependencies = [
 name = "airtandem-audio"
 version = "0.1.0"
 dependencies = [
+ "airtandem-upnp",
  "tracing",
  "windows",
  "windows-core",

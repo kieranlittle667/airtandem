@@ -32,10 +32,11 @@ cargo test
 
 The tests don't play anything or send audio to any speaker.
 
-Three manual checks are available:
+Four manual checks are available:
 
 - `cargo run -p airtandem-audio --example probe` lists apps and devices, then captures all system audio for two seconds and prints how loud it was. Add an app's process ID to capture that app instead. Nothing is played or sent.
 - `cargo run -p airtandem-audio --example cable` plays a tone into VB-Audio Virtual Cable and captures it from the other end, if the cable is installed. Nobody hears it.
+- `cargo run -p airtandem-audio --example send -- "Kitchen" 20 Spotify` sends an app to a network speaker for 20 seconds, then stops it. Leave out the app name to send all system audio. This one plays out loud.
 - `cargo test -p airtandem-upnp --test discover -- --ignored --nocapture` lists the UPnP speakers on your network. Nothing is played.
 
 ## Layout
