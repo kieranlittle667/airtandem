@@ -9,6 +9,8 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [The main window](#the-main-window)
 - [Choosing what to send](#choosing-what-to-send)
 - [Turning speakers on and off](#turning-speakers-on-and-off)
+- [Kinds of speaker](#kinds-of-speaker)
+- [What's playing](#whats-playing)
 - [Volume](#volume)
 - [Lining up speakers with a delay](#lining-up-speakers-with-a-delay)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -35,7 +37,8 @@ To stop, press Space on each speaker again, or press Ctrl+Shift+T to turn them a
 From top to bottom, the window has:
 
 - **Source**: what AirTandem sends.
-- **Speakers**: every speaker found. Each row gives the speaker's name, whether it's on the network or this computer, whether it's on, and its volume once on.
+- **Now playing**: the track the source is playing, if it says. You can read it with the arrow keys but not change it.
+- **Speakers**: every speaker found. Each row gives the speaker's name, how AirTandem reaches it (AirPlay, Google Cast, UPnP or this computer), whether it's on, and its volume.
 - **Volume** and **Delay in milliseconds**: settings for the speaker selected in the Speakers list.
 
 The status bar at the bottom shows the last message. Screen readers also announce these messages as they happen.
@@ -62,16 +65,44 @@ If someone else starts playing something else on a network speaker, or stops it 
 
 Press F5 to search for speakers again, for example after turning a speaker on at the wall. Speakers that are on stay in the list.
 
+## Kinds of speaker
+
+- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on.
+- **Google Cast**: Chromecasts, Google Nest speakers and speakers with Chromecast built in.
+- **UPnP**: UPnP and DLNA players that don't offer AirPlay.
+- **This computer**: sound devices on this computer, including Bluetooth headphones and speakers that Windows has connected.
+
+### AirPlay passwords
+
+If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. AirTandem remembers it in its settings file, so it isn't asked for again. If the password changes, AirTandem says the saved one wasn't accepted and asks again.
+
+### Apple TVs and Macs
+
+Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. Choose Everyone or Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop and Handoff, Allow AirPlay for.
+
+## What's playing
+
+AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on.
+
+AirTandem can read what's playing from:
+
+- apps that show their track in the Windows media controls, such as Spotify, Apple Music, foobar2000, Chrome, Edge and Firefox
+- the window titles of foobar2000, Winamp, VLC, Spotify, MusicBee, AIMP, Chrome, Edge and Firefox
+- iTunes
+
+If an app gives nothing, speakers show the app's name instead. For all system audio, AirTandem uses whichever app Windows shows in its media controls. Inputs have no track details.
+
 ## Volume
 
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
 
-- For network speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
+- For UPnP and Google Cast speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
+- For AirPlay speakers, AirTandem sets the volume when the speaker turns on, and remembers it between runs. You can set it before turning the speaker on.
 - For speakers on this computer, AirTandem sets the level itself, and remembers it between runs. The Windows volume still applies as well.
 
 ## Lining up speakers with a delay
 
-Network speakers buffer several seconds of audio before they play, and different makes buffer different amounts. Speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
+Network speakers buffer audio before they play, and different makes buffer different amounts. AirPlay speakers keep in step with each other, a couple of seconds behind. UPnP and Google Cast speakers can lag several seconds, and speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
 
 1. Select the speaker that plays first, which is usually one on this computer.
 2. Move to Delay in milliseconds and type how long to hold it back. 1000 is one second.
@@ -96,13 +127,14 @@ All of these are also in the menus.
 
 ## Settings and logs
 
-AirTandem keeps its settings in `%APPDATA%\AirTandem`. Choose File, Open settings folder to go there.
+AirTandem keeps its settings in `%APPDATA%\AirTandem`. Choose File, Open settings folder to go there. AirPlay passwords are saved there as plain text, so anyone who can read your files can read them.
 
 Warnings are logged to `airtandem.log` in that folder. To log more, set the `AIRTANDEM_LOG` environment variable to `info` or `debug` before starting AirTandem.
 
 ## Known limitations
 
-- AirPlay and Google Cast speakers aren't supported yet.
-- Network speakers lag several seconds behind, depending on the make. That suits music better than video.
+- Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
+- Apple TVs and Macs that only allow devices on the same Apple account, or that ask for an on-screen code, can't be used yet.
+- Speakers don't send play, pause or skip back to the app yet.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.

@@ -9,7 +9,8 @@ const FILE: &str = "settings.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeakerSettings {
-    /// For speakers on this computer, from 0 to 100. Network speakers keep their own.
+    /// From 0 to 100, for speakers on this computer and AirPlay ones. Other network speakers keep
+    /// their own.
     pub volume: u8,
     /// How long to hold this speaker back, to line it up with slower ones.
     pub delay_ms: u32,
@@ -28,6 +29,9 @@ pub struct Settings {
     pub source: String,
     /// By speaker id.
     pub speakers: BTreeMap<String, SpeakerSettings>,
+    /// AirPlay passwords, by speaker id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub passwords: BTreeMap<String, String>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
 }

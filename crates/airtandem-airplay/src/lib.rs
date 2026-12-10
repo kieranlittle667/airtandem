@@ -1,1 +1,749 @@
+//! Streaming live audio to AirPlay receivers.
+//!
+//! Receivers that take unencrypted audio get AirPlay 1: raw 16-bit PCM over RTP, controlled over
+//! RTSP, with an optional password. Receivers that insist on AirPlay 2, such as Apple TVs and
+//! Macs, get transient pairing, which works when they're set to let anyone on the network play.
+//! The protocol details follow pyatv and RAOP-Player.
 
+pub mod pairing;
+mod rtsp;
+mod stream;
+
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use airtandem_audio::Tap;
+use pairing::{HapCipher, derive_key};
+use rtsp::{Response, Rtsp};
+use stream::{AudioCipher, Ports, Sockets, Streamer};
+use tracing::{debug, info, warn};
+
+/// A receiver found on the network.
+#[derive(Debug, Clone)]
+pub struct AirPlayDevice {
+    pub name: String,
+    /// The hardware address the receiver advertises, which stays the same across restarts.
+    pub id: String,
+    pub model: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub needs_password: bool,
+    /// Whether it takes AirPlay 1's unencrypted audio.
+    pub plain_audio: bool,
+    /// Whether its features say it speaks AirPlay 2.
+    pub airplay2: bool,
+}
+
+impl AirPlayDevice {
+    /// Apple's own receivers, which are happier with AirPlay 2.
+    fn is_apple(&self) -> bool {
+        ["AppleTV", "AudioAccessory", "Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
+    }
+
+    /// The versions to try, best first.
+    fn versions(&self) -> Vec<Version> {
+        match (self.plain_audio, self.airplay2) {
+            (true, true) if self.is_apple() => vec![Version::Two, Version::One],
+            (true, _) | (false, false) => vec![Version::One],
+            (false, true) => vec![Version::Two],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Version {
+    One,
+    Two,
+}
+
+impl Version {
+    fn number(self) -> u8 {
+        if self == Self::One { 1 } else { 2 }
+    }
+}
+
+/// Parses the features field: one hex number, or two separated by a comma, low half first.
+fn features(text: &str) -> u64 {
+    let parse = |part: &str| {
+        let part = part.trim();
+        let digits = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")).unwrap_or(part);
+        u64::from_str_radix(digits, 16).unwrap_or(0)
+    };
+    match text.split_once(',') {
+        Some((low, high)) => parse(low) | (parse(high) << 32),
+        None => parse(text),
+    }
+}
+
+/// Looks for receivers for up to `wait`.
+pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
+    let mut devices: Vec<AirPlayDevice> = airtandem_mdns::browse("_raop._tcp.local.", wait)
+        .into_iter()
+        .map(|found| {
+            let (id, name) = found.instance.split_once('@').map_or_else(
+                || (found.instance.clone(), found.instance.clone()),
+                |(id, name)| (id.to_owned(), name.to_owned()),
+            );
+            let encryption = found.txt("et").unwrap_or("0");
+            let feature_bits = features(found.txt("ft").or_else(|| found.txt("sf")).unwrap_or("0"));
+            AirPlayDevice {
+                name,
+                id,
+                model: found.txt("am").unwrap_or_default().to_owned(),
+                address: found.address,
+                port: found.port,
+                needs_password: found.txt("pw").is_some_and(|p| p == "true" || p == "1"),
+                plain_audio: encryption.split(',').any(|e| e.trim() == "0"),
+                airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
+            }
+        })
+        .collect();
+    devices.sort_by_key(|d| d.name.to_lowercase());
+    devices
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// The picture's type, such as image/jpeg, and its bytes.
+    pub artwork: Option<(String, Vec<u8>)>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The receiver wants a password and none was given, or it was wrong.
+    PasswordNeeded,
+    /// The receiver only allows devices it has paired with, which AirTandem can't do yet.
+    PairingNeeded,
+    Failed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordNeeded => f.write_str("the speaker needs a password"),
+            Self::PairingNeeded => f.write_str("the speaker only accepts devices paired with it"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<String> for Error {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.to_owned())
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// AirPlay volume in decibels: -30 to 0, or -144 for silence.
+fn volume_db(volume: u8) -> f32 {
+    if volume == 0 { -144.0 } else { -30.0 + 30.0 * f32::from(volume.min(100)) / 100.0 }
+}
+
+fn check(response: &Response, what: &str) -> Result<()> {
+    match response.status {
+        200..=299 => Ok(()),
+        401 => Err(Error::PasswordNeeded),
+        403 | 470 => Err(Error::PairingNeeded),
+        status => Err(Error::Failed(format!("the speaker refused {what} ({status})"))),
+    }
+}
+
+/// DMAP, the tag format track details travel in: a four-letter name, a big-endian length, then
+/// the value.
+fn dmap(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    let mut out = name.to_vec();
+    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+fn dmap_listing(metadata: &Metadata) -> Vec<u8> {
+    let mut items = Vec::new();
+    for (tag, text) in [(b"minm", &metadata.title), (b"asar", &metadata.artist), (b"asal", &metadata.album)] {
+        if !text.is_empty() {
+            items.extend(dmap(tag, text.as_bytes()));
+        }
+    }
+    dmap(b"mlit", &items)
+}
+
+/// What the session thread is asked to do.
+enum Command {
+    Volume(u8),
+    Metadata(Box<Metadata>),
+}
+
+struct Control {
+    rtsp: Rtsp,
+    streamer: Streamer,
+    version: Version,
+    password: Option<String>,
+}
+
+impl Control {
+    fn session_headers(&self) -> Vec<(&'static str, String)> {
+        self.rtsp.session.iter().map(|session| ("Session", session.clone())).collect()
+    }
+
+    fn set_volume(&mut self, volume: u8) -> Result<()> {
+        let body = format!("volume: {:.6}\r\n", volume_db(volume));
+        let headers = self.session_headers();
+        let password = self.password.clone();
+        let response = self.rtsp.request(
+            "SET_PARAMETER",
+            None,
+            &headers,
+            Some(("text/parameters", body.as_bytes())),
+            password.as_deref(),
+        )?;
+        check(&response, "the volume")
+    }
+
+    fn set_metadata(&mut self, metadata: &Metadata) -> Result<()> {
+        let mut headers = self.session_headers();
+        headers.push(("RTP-Info", format!("rtptime={}", self.streamer.rtp_time())));
+        let listing = dmap_listing(metadata);
+        let password = self.password.clone();
+        let response = self.rtsp.request(
+            "SET_PARAMETER",
+            None,
+            &headers,
+            Some(("application/x-dmap-tagged", &listing)),
+            password.as_deref(),
+        )?;
+        check(&response, "the track details")?;
+        if let Some((kind, picture)) = &metadata.artwork {
+            let response =
+                self.rtsp.request("SET_PARAMETER", None, &headers, Some((kind, picture)), password.as_deref())?;
+            check(&response, "the artwork")?;
+        }
+        Ok(())
+    }
+
+    fn feedback(&mut self) {
+        let password = self.password.clone();
+        if let Err(e) = self.rtsp.request("POST", Some("/feedback"), &[], None, password.as_deref()) {
+            debug!("feedback wasn't accepted: {e}");
+        }
+    }
+
+    fn teardown(&mut self) {
+        let headers = self.session_headers();
+        let password = self.password.clone();
+        let _ = self.rtsp.request("TEARDOWN", None, &headers, None, password.as_deref());
+    }
+}
+
+/// Threads that must keep running alongside the audio: timing answers and, for AirPlay 2, the
+/// event channel. They stop when this is dropped.
+struct Background {
+    timing_stop: Arc<AtomicBool>,
+    timing_thread: Option<JoinHandle<()>>,
+    events: Option<EventChannel>,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.events = None;
+        self.timing_stop.store(true, Ordering::Release);
+        if let Some(thread) = self.timing_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Everything that's set up before the audio starts.
+struct Setup {
+    rtsp: Rtsp,
+    sockets: Sockets,
+    clock: Arc<stream::PreparedClock>,
+    start: stream::Start,
+    heard: Arc<Mutex<Instant>>,
+    ports: Ports,
+    cipher: Option<AudioCipher>,
+    background: Background,
+}
+
+fn parse_transport(header: &str, name: &str) -> Option<u16> {
+    header.split(';').find_map(|part| part.trim().strip_prefix(&format!("{name}="))?.parse().ok())
+}
+
+fn begin(device: &AirPlayDevice) -> Result<(Rtsp, Sockets, Arc<stream::PreparedClock>, stream::Start)> {
+    let rtsp = Rtsp::connect(SocketAddr::from((device.address, device.port)))
+        .map_err(|e| Error::Failed(format!("couldn't reach the speaker: {e}")))?;
+    let sockets = Sockets::bind(rtsp.local).map_err(|e| Error::Failed(format!("couldn't open a port: {e}")))?;
+    let mut ssrc = [0u8; 4];
+    let _ = getrandom::fill(&mut ssrc);
+    let (clock, start) = Streamer::prepare(u32::from_le_bytes(ssrc));
+    Ok((rtsp, sockets, clock, start))
+}
+
+fn start_timing(sockets: &Sockets) -> Result<(Background, Arc<Mutex<Instant>>)> {
+    let socket = sockets.timing.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
+    let (timing_stop, heard, thread) = Streamer::answer_timing(socket);
+    Ok((Background { timing_stop, timing_thread: Some(thread), events: None }, heard))
+}
+
+fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
+    let (mut rtsp, sockets, clock, start) = begin(device)?;
+    let (local, remote) = (rtsp.local, rtsp.remote);
+    let response = rtsp.request("OPTIONS", Some("*"), &[], None, password)?;
+    // Some receivers only ask for the password at ANNOUNCE, so don't give up on OPTIONS yet.
+    if response.status != 401 {
+        check(&response, "the connection")?;
+    }
+    let sdp = format!(
+        "v=0\r\no=AirTandem {id} 0 IN IP4 {local}\r\ns=AirTandem\r\nc=IN IP4 {remote}\r\nt=0 0\r\nm=audio 0 RTP/AVP 96\r\n\
+         a=rtpmap:96 L16/44100/2\r\na=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n",
+        id = rtsp.session_id
+    );
+    let response = rtsp.request("ANNOUNCE", None, &[], Some(("application/sdp", sdp.as_bytes())), password)?;
+    check(&response, "the audio format")?;
+
+    let (background, heard) = start_timing(&sockets)?;
+    let transport = format!(
+        "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={};timing_port={}",
+        sockets.control_port(),
+        sockets.timing_port()
+    );
+    let response = rtsp.request("SETUP", None, &[("Transport", transport)], None, password)?;
+    check(&response, "the stream")?;
+    let reply = response.header("transport").unwrap_or_default().to_owned();
+    let audio_port = parse_transport(&reply, "server_port").ok_or("the speaker didn't say where to send audio")?;
+    let control_port = parse_transport(&reply, "control_port").unwrap_or(audio_port + 1);
+    rtsp.session = response.header("session").map(|s| s.split(';').next().unwrap_or(s).to_owned());
+    Ok(Setup {
+        rtsp,
+        sockets,
+        clock,
+        start,
+        heard,
+        ports: Ports {
+            audio: SocketAddr::from((device.address, audio_port)),
+            control: SocketAddr::from((device.address, control_port)),
+        },
+        cipher: None,
+        background,
+    })
+}
+
+fn plist_body(value: &plist::Value) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    value.to_writer_binary(&mut body).map_err(|e| Error::Failed(format!("couldn't write the setup request: {e}")))?;
+    Ok(body)
+}
+
+fn plist_reply(response: &Response) -> Result<plist::Dictionary> {
+    plist::from_bytes::<plist::Dictionary>(&response.body)
+        .map_err(|e| Error::Failed(format!("the speaker's setup answer made no sense: {e}")))
+}
+
+fn integer(dictionary: &plist::Dictionary, key: &str) -> Option<u16> {
+    dictionary.get(key)?.as_unsigned_integer().and_then(|n| u16::try_from(n).ok())
+}
+
+fn uuid() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+/// The connection an AirPlay 2 receiver sends events over. It only needs polite answers.
+struct EventChannel {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EventChannel {
+    fn open(address: SocketAddr, shared: &[u8]) -> Result<Self> {
+        // Some receivers open the port a moment after saying where it is.
+        let mut stream = None;
+        for _ in 0..5 {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                Ok(connected) => {
+                    stream = Some(connected);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_secs(1)),
+            }
+        }
+        let stream = stream.ok_or("couldn't open the speaker's event channel")?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        // The receiver writes with its write key, which is our read key, and the other way round.
+        let cipher = HapCipher::new(
+            &derive_key(shared, "Events-Salt", "Events-Read-Encryption-Key"),
+            &derive_key(shared, "Events-Salt", "Events-Write-Encryption-Key"),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = thread::spawn(move || answer_events(stream, cipher, &stopping));
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for EventChannel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+}
+
+fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool) {
+    use std::io::{Read, Write};
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !stop.load(Ordering::Acquire) {
+        let count = match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(count) => count,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(_) => return,
+        };
+        let Ok(opened) = cipher.decrypt(&chunk[..count]) else { return };
+        received.extend(opened);
+        while let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&received[..end]).into_owned();
+            let length: usize = header_value(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if received.len() < end + 4 + length {
+                break;
+            }
+            received.drain(..end + 4 + length);
+            let cseq = header_value(&head, "cseq").unwrap_or_default();
+            debug!("speaker event: {}", head.lines().next().unwrap_or_default());
+            let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
+            if stream.write_all(&cipher.encrypt(reply.as_bytes())).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
+    let (mut rtsp, sockets, clock, start) = begin(device)?;
+    let pairing_headers = [("X-Apple-HKP", "4".to_owned()), ("Connection", "keep-alive".to_owned())];
+    // Older receivers don't know this, and that's fine.
+    let _ = rtsp.request("POST", Some("/pair-pin-start"), &pairing_headers, None, None);
+    let first = pairing::transient_start();
+    let response =
+        rtsp.request("POST", Some("/pair-setup"), &pairing_headers, Some(("application/octet-stream", &first)), None)?;
+    match response.status {
+        200..=299 => {}
+        401 | 403 | 470 => return Err(Error::PairingNeeded),
+        status => return Err(Error::Failed(format!("the speaker refused to pair ({status})"))),
+    }
+    let (body, shared) = pairing::transient_step(&response.body)
+        .map_err(|e| if e.contains("refused") { Error::PairingNeeded } else { Error::Failed(e) })?;
+    let response =
+        rtsp.request("POST", Some("/pair-setup"), &pairing_headers, Some(("application/octet-stream", &body)), None)?;
+    let refused = pairing::tlv::find(&pairing::tlv::read(&response.body), pairing::tlv::ERROR).is_some();
+    if !(200..300).contains(&response.status) || refused {
+        return Err(Error::PairingNeeded);
+    }
+    rtsp.encrypt(HapCipher::new(
+        &derive_key(&shared, "Control-Salt", "Control-Write-Encryption-Key"),
+        &derive_key(&shared, "Control-Salt", "Control-Read-Encryption-Key"),
+    ));
+
+    let (mut background, heard) = start_timing(&sockets)?;
+    let mut base = plist::Dictionary::new();
+    base.insert("deviceID".into(), rtsp.dacp_id.clone().into());
+    base.insert("sessionUUID".into(), uuid().into());
+    base.insert("timingPort".into(), u64::from(sockets.timing_port()).into());
+    base.insert("timingProtocol".into(), "NTP".into());
+    base.insert("isMultiSelectAirPlay".into(), true.into());
+    base.insert("groupContainsGroupLeader".into(), false.into());
+    base.insert("name".into(), "AirTandem".into());
+    base.insert("senderSupportsRelay".into(), false.into());
+    base.insert("statsCollectionEnabled".into(), false.into());
+    let body = plist_body(&base.into())?;
+    let response = rtsp.request("SETUP", None, &[], Some(("application/x-apple-binary-plist", &body)), None)?;
+    check(&response, "the session")?;
+    let reply = plist_reply(&response)?;
+    let event_port = integer(&reply, "eventPort").ok_or("the speaker didn't give an event port")?;
+    background.events = Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared)?);
+
+    let audio_key = derive_key(&shared, "Events-Salt", "Events-Write-Encryption-Key");
+    let mut stream = plist::Dictionary::new();
+    stream.insert("audioFormat".into(), 0x800u64.into());
+    stream.insert("audioMode".into(), "default".into());
+    stream.insert("controlPort".into(), u64::from(sockets.control_port()).into());
+    stream.insert("ct".into(), 1u64.into());
+    stream.insert("isMedia".into(), true.into());
+    stream.insert("latencyMax".into(), 88_200u64.into());
+    stream.insert("latencyMin".into(), 11_025u64.into());
+    stream.insert("shk".into(), plist::Value::Data(audio_key.to_vec()));
+    stream.insert("spf".into(), u64::from(stream::FRAMES_PER_PACKET).into());
+    stream.insert("sr".into(), u64::from(stream::SAMPLE_RATE).into());
+    stream.insert("type".into(), 0x60u64.into());
+    stream.insert("supportsDynamicStreamID".into(), false.into());
+    stream.insert("streamConnectionID".into(), u64::from(rtsp.session_id).into());
+    let mut request = plist::Dictionary::new();
+    request.insert("streams".into(), plist::Value::Array(vec![stream.into()]));
+    let body = plist_body(&request.into())?;
+    let response = rtsp.request("SETUP", None, &[], Some(("application/x-apple-binary-plist", &body)), None)?;
+    check(&response, "the stream")?;
+    let reply = plist_reply(&response)?;
+    let described = reply
+        .get("streams")
+        .and_then(plist::Value::as_array)
+        .and_then(|s| s.first())
+        .and_then(plist::Value::as_dictionary)
+        .ok_or("the speaker didn't describe the stream")?;
+    let audio_port = integer(described, "dataPort").ok_or("the speaker didn't say where to send audio")?;
+    let control_port = integer(described, "controlPort").unwrap_or(audio_port);
+    Ok(Setup {
+        rtsp,
+        sockets,
+        clock,
+        start,
+        heard,
+        ports: Ports {
+            audio: SocketAddr::from((device.address, audio_port)),
+            control: SocketAddr::from((device.address, control_port)),
+        },
+        cipher: Some(AudioCipher::new(&audio_key)),
+        background,
+    })
+}
+
+/// Audio streaming to one receiver. Ends when stopped or dropped.
+pub struct Session {
+    commands: Arc<Mutex<Vec<Command>>>,
+    stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    /// 1 or 2.
+    pub version: u8,
+}
+
+impl Session {
+    /// Connects, starts the audio from `tap` and sets the volume (0 to 100). Tries AirPlay 2 or 1
+    /// as the receiver suits, then the other if the first fails.
+    pub fn start(
+        device: &AirPlayDevice,
+        tap: Tap,
+        volume: u8,
+        metadata: &Metadata,
+        password: Option<&str>,
+    ) -> Result<Self> {
+        let mut last = Error::Failed("the speaker couldn't be set up".into());
+        for version in device.versions() {
+            let setup = match version {
+                Version::One => setup_one(device, password),
+                Version::Two => setup_two(device),
+            };
+            match setup {
+                Ok(setup) => return Self::run(setup, tap, version, volume, metadata, password),
+                Err(e) => {
+                    warn!("AirPlay {} to {} failed: {e}", version.number(), device.name);
+                    // A password problem won't go away with the other version.
+                    if matches!(e, Error::PasswordNeeded) {
+                        return Err(e);
+                    }
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn run(
+        setup: Setup,
+        tap: Tap,
+        version: Version,
+        volume: u8,
+        metadata: &Metadata,
+        password: Option<&str>,
+    ) -> Result<Self> {
+        let Setup { rtsp, sockets, clock, start, heard, ports, cipher, background } = setup;
+        let control_socket = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
+        let streamer = Streamer::start(&clock, tap, control_socket, &ports, cipher, heard)
+            .map_err(|e| Error::Failed(format!("couldn't start the audio: {e}")))?;
+        let mut control = Control { rtsp, streamer, version, password: password.map(str::to_owned) };
+        let mut headers = control.session_headers();
+        headers.push(("Range", "npt=0-".to_owned()));
+        headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
+        let response = control.rtsp.request("RECORD", None, &headers, None, password)?;
+        check(&response, "playback")?;
+        if let Err(e) = control.set_volume(volume) {
+            warn!("couldn't set the volume: {e}");
+        }
+        if *metadata != Metadata::default()
+            && let Err(e) = control.set_metadata(metadata)
+        {
+            debug!("the speaker didn't take the track details: {e}");
+        }
+        info!("streaming over AirPlay {}", version.number());
+
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread = {
+            let (commands, stop, alive) = (Arc::clone(&commands), Arc::clone(&stop), Arc::clone(&alive));
+            thread::Builder::new()
+                .name("airplay-session".into())
+                .spawn(move || {
+                    session_loop(control, &commands, &stop, &alive);
+                    // Timing answers and events stop only once the session has been torn down.
+                    drop(background);
+                    drop(sockets);
+                })
+                .map_err(|e| Error::Failed(e.to_string()))?
+        };
+        Ok(Self { commands, stop, alive, thread: Some(thread), version: version.number() })
+    }
+
+    /// Whether the receiver is still taking the audio.
+    pub fn is_playing(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn set_volume(&self, volume: u8) {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Volume(volume));
+    }
+
+    pub fn set_metadata(&self, metadata: Metadata) {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Metadata(Box::new(metadata)));
+    }
+
+    pub fn stop(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn session_loop(mut control: Control, commands: &Mutex<Vec<Command>>, stop: &AtomicBool, alive: &AtomicBool) {
+    let interval = if control.version == Version::Two { Duration::from_secs(2) } else { Duration::from_secs(25) };
+    let mut last_feedback = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let pending: Vec<Command> = std::mem::take(&mut *commands.lock().unwrap_or_else(PoisonError::into_inner));
+        // Only the latest volume matters.
+        let mut volume = None;
+        for command in pending {
+            match command {
+                Command::Volume(v) => volume = Some(v),
+                Command::Metadata(metadata) => {
+                    if let Err(e) = control.set_metadata(&metadata) {
+                        debug!("the speaker didn't take the track details: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(volume) = volume
+            && let Err(e) = control.set_volume(volume)
+        {
+            warn!("couldn't set the volume: {e}");
+        }
+        if last_feedback.elapsed() >= interval {
+            last_feedback = Instant::now();
+            control.feedback();
+        }
+        // Receivers ask the time every few seconds while they play. One that's stopped asking
+        // for half a minute has gone, or been taken over.
+        if control.streamer.last_heard().elapsed() > Duration::from_secs(30) {
+            warn!("the speaker stopped answering");
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    debug!("{} packets sent", control.streamer.packets_sent());
+    control.teardown();
+    alive.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn features_read_both_halves() {
+        assert_eq!(features("0x5A7FFFF7,0x1E"), 0x1E_5A7F_FFF7);
+        assert_eq!(features("0x445F8A00"), 0x445F_8A00);
+        assert_eq!(features(""), 0);
+    }
+
+    #[test]
+    fn volume_follows_airplay_decibels() {
+        assert_eq!(volume_db(0), -144.0);
+        assert_eq!(volume_db(100), 0.0);
+        assert_eq!(volume_db(50), -15.0);
+    }
+
+    #[test]
+    fn transport_ports_are_read() {
+        let header = "RTP/AVP/UDP;unicast;mode=record;server_port=6000;control_port=6001;timing_port=6002";
+        assert_eq!(parse_transport(header, "server_port"), Some(6000));
+        assert_eq!(parse_transport(header, "control_port"), Some(6001));
+        assert_eq!(parse_transport(header, "event_port"), None);
+    }
+
+    #[test]
+    fn track_details_are_tagged() {
+        let metadata = Metadata { title: "Song".into(), artist: "Band".into(), ..Metadata::default() };
+        let listing = dmap_listing(&metadata);
+        assert_eq!(&listing[..4], b"mlit");
+        assert_eq!(u32::from_be_bytes([listing[4], listing[5], listing[6], listing[7]]) as usize, listing.len() - 8);
+        assert_eq!(&listing[8..12], b"minm");
+        assert!(!listing.windows(4).any(|w| w == b"asal"));
+    }
+
+    #[test]
+    fn apple_tvs_try_airplay_2_first() {
+        let device = AirPlayDevice {
+            name: "Living Room".into(),
+            id: "AA".into(),
+            model: "AppleTV14,1".into(),
+            address: Ipv4Addr::LOCALHOST,
+            port: 7000,
+            needs_password: false,
+            plain_audio: true,
+            airplay2: true,
+        };
+        assert_eq!(device.versions(), vec![Version::Two, Version::One]);
+        let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };
+        assert_eq!(sonos.versions(), vec![Version::One]);
+    }
+}

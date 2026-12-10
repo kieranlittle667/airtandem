@@ -2,20 +2,52 @@
 //!
 //! Everything that talks to the network runs on a worker thread; these functions block.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    net::IpAddr,
+    sync::{Arc, Mutex, PoisonError},
+};
 
+use airtandem_airplay::AirPlayDevice;
 use airtandem_audio::{
     Hub, TapCloser, WavStream,
-    windows::{Device, Gain, LocalOutput},
+    windows::{Device, Gain, LocalOutput, NowPlaying},
 };
+use airtandem_cast::CastDevice;
 use airtandem_upnp::{Body, Metadata, Open, Relay, Renderer, TransportState};
+
+use crate::settings::SpeakerSettings;
 
 #[derive(Clone)]
 pub enum Kind {
     /// A UPnP or DLNA player, which includes Sonos.
-    Network(Box<Renderer>),
+    Upnp(Box<Renderer>),
+    /// An AirPlay receiver. Many also speak UPnP, which is tried if AirPlay fails.
+    AirPlay { device: Box<AirPlayDevice>, fallback: Option<Box<Renderer>> },
+    /// A Google Cast device, such as a Chromecast or a Nest speaker.
+    Cast(Box<CastDevice>),
     /// A sound device on this computer, including Bluetooth ones Windows has connected.
     Local(Device),
+}
+
+impl Kind {
+    /// What the speaker list calls it.
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Upnp(_) => "UPnP",
+            Self::AirPlay { .. } => "AirPlay",
+            Self::Cast(_) => "Google Cast",
+            Self::Local(_) => "this computer",
+        }
+    }
+
+    /// Whether AirTandem keeps the volume itself, rather than asking the speaker for its own.
+    pub fn keeps_volume(&self) -> bool {
+        matches!(self, Self::AirPlay { .. } | Self::Local(_))
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
 }
 
 pub enum State {
@@ -30,24 +62,22 @@ pub struct Speaker {
     pub name: String,
     pub kind: Kind,
     pub state: State,
-    /// A network speaker's own volume, once read.
+    /// A UPnP or Cast speaker's own volume, once read.
     pub volume: Option<u8>,
-    /// A volume waiting to be sent to a network speaker.
+    /// A volume waiting to be sent to a UPnP speaker.
     pub pending_volume: Option<u8>,
     /// Whether a volume is on its way to the speaker now.
     pub sending_volume: bool,
 }
 
 impl Speaker {
-    pub fn network(renderer: Renderer) -> Self {
-        Self::new(format!("upnp:{}", renderer.id), renderer.name.clone(), Kind::Network(Box::new(renderer)))
-    }
-
-    pub fn local(device: Device) -> Self {
-        Self::new(format!("local:{}", device.id), device.name.clone(), Kind::Local(device))
-    }
-
-    fn new(id: String, name: String, kind: Kind) -> Self {
+    pub fn new(kind: Kind) -> Self {
+        let (id, name) = match &kind {
+            Kind::Upnp(renderer) => (format!("upnp:{}", renderer.id), renderer.name.clone()),
+            Kind::AirPlay { device, .. } => (format!("airplay:{}", device.id), device.name.clone()),
+            Kind::Cast(device) => (format!("cast:{}", device.id), device.name.clone()),
+            Kind::Local(device) => (format!("local:{}", device.id), device.name.clone()),
+        };
         Self { id, name, kind, state: State::Off, volume: None, pending_volume: None, sending_volume: false }
     }
 
@@ -55,17 +85,24 @@ impl Speaker {
         !matches!(self.state, State::Off)
     }
 
+    /// The volume to show: AirTandem's own for speakers it keeps it for, otherwise the speaker's.
+    pub fn shown_volume(&self, saved: u8) -> Option<u8> {
+        match &self.state {
+            // AirPlay that fell back to UPnP uses the speaker's own volume.
+            State::On(Link::Upnp(_)) => self.volume,
+            _ if self.kind.keeps_volume() => Some(saved),
+            _ => self.volume,
+        }
+    }
+
     /// The row the speaker list shows.
-    pub fn row(&self, local_volume: u8) -> String {
-        let place = match self.kind {
-            Kind::Network(_) => "network",
-            Kind::Local(_) => "this computer",
+    pub fn row(&self, saved_volume: u8) -> String {
+        let place = match (&self.kind, &self.state) {
+            // Say so when AirPlay didn't work and UPnP did instead.
+            (Kind::AirPlay { .. }, State::On(Link::Upnp(_))) => "UPnP",
+            (kind, _) => kind.describe(),
         };
-        let volume = match self.kind {
-            Kind::Network(_) => self.volume,
-            Kind::Local(_) => Some(local_volume),
-        };
-        match (&self.state, volume) {
+        match (&self.state, self.shown_volume(saved_volume)) {
             (State::Off, _) => format!("{}, {place}, off", self.name),
             (State::Connecting, _) => format!("{}, {place}, connecting", self.name),
             (State::On(_), Some(volume)) => format!("{}, {place}, on, volume {volume}", self.name),
@@ -74,24 +111,104 @@ impl Speaker {
     }
 }
 
+/// Builds the list of network speakers from what each search found. A speaker that offers both
+/// AirPlay and UPnP is listed once, as AirPlay, with UPnP to fall back on.
+pub fn merge(renderers: Vec<Renderer>, airplay: Vec<AirPlayDevice>, cast: Vec<CastDevice>) -> Vec<Kind> {
+    let mut renderers: Vec<Option<Renderer>> = renderers.into_iter().map(Some).collect();
+    let mut kinds = Vec::new();
+    for device in airplay {
+        let fallback = renderers
+            .iter_mut()
+            .find(|r| r.as_ref().is_some_and(|r| r.address == IpAddr::V4(device.address)))
+            .and_then(Option::take)
+            .map(Box::new);
+        kinds.push(Kind::AirPlay { device: Box::new(device), fallback });
+    }
+    kinds.extend(renderers.into_iter().flatten().map(|r| Kind::Upnp(Box::new(r))));
+    kinds.extend(cast.into_iter().map(|d| Kind::Cast(Box::new(d))));
+    kinds
+}
+
 pub enum Link {
-    Network(Box<NetworkLink>),
+    Upnp(Box<NetworkLink>),
+    AirPlay(Box<airtandem_airplay::Session>),
+    Cast(Box<CastLink>),
     Local { _output: LocalOutput, gain: Gain },
 }
 
-/// A network speaker playing our stream.
-pub struct NetworkLink {
-    pub renderer: Renderer,
-    pub url: String,
+impl Link {
+    /// Stops the speaker. Blocks while it's told, so run it off the UI thread.
+    pub fn stop(self) {
+        match self {
+            Self::Upnp(link) => link.stop(),
+            Self::AirPlay(session) => session.stop(),
+            Self::Cast(link) => link.session.stop(),
+            Self::Local { .. } => {}
+        }
+    }
+
+    /// Passes on what's playing, to speakers that can show it while they play.
+    pub fn set_track(&self, track: &NowPlaying) {
+        if let Self::AirPlay(session) = self {
+            session.set_metadata(airplay_metadata(track));
+        }
+    }
+}
+
+/// Stops a speaker on a thread of its own, so the window doesn't wait for the network.
+pub fn stop_in_background(link: Link) {
+    if matches!(link, Link::Local { .. }) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("stop".into()).spawn(move || link.stop());
+}
+
+/// Serves the hub as an endless WAV file at a private address that only `player` can fetch.
+struct Served {
+    url: String,
     relay: Relay,
     closers: Arc<Mutex<Vec<TapCloser>>>,
 }
 
+impl Served {
+    fn start(player: IpAddr, hub: Arc<Hub>, delay_ms: u32) -> Result<Self, String> {
+        let relay = Relay::start(player).map_err(|e| format!("couldn't start serving audio: {e}"))?;
+        let closers: Arc<Mutex<Vec<TapCloser>>> = Arc::default();
+        let opened = Arc::clone(&closers);
+        let open: Open = Arc::new(move || {
+            let tap = hub.tap(delay_ms);
+            opened.lock().unwrap_or_else(PoisonError::into_inner).push(tap.closer());
+            Ok(Body { reader: Box::new(WavStream::new(tap)), length: None })
+        });
+        let url = relay.publish("audio/wav", "wav", open).map_err(|e| e.to_string())?;
+        Ok(Self { url, relay, closers })
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.relay.withdraw(&self.url);
+        for closer in self.closers.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+            closer.close();
+        }
+    }
+}
+
+/// A UPnP speaker playing our stream.
+pub struct NetworkLink {
+    pub renderer: Renderer,
+    served: Served,
+}
+
 impl NetworkLink {
+    pub fn url(&self) -> &str {
+        &self.served.url
+    }
+
     /// Tells the speaker to stop, then stops serving it. A speaker that has moved on to
     /// something else, such as AirPlay or its own app, is left alone.
     pub fn stop(self) {
-        if !is_ours(&self.renderer, &self.url) {
+        if !is_ours(&self.renderer, self.url()) {
             tracing::debug!(speaker = %self.renderer.name, "not stopping a speaker playing something else");
             return;
         }
@@ -101,13 +218,10 @@ impl NetworkLink {
     }
 }
 
-impl Drop for NetworkLink {
-    fn drop(&mut self) {
-        self.relay.withdraw(&self.url);
-        for closer in self.closers.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
-            closer.close();
-        }
-    }
+/// A Cast device playing our stream.
+pub struct CastLink {
+    pub session: airtandem_cast::Session,
+    _served: Served,
 }
 
 /// Whether the speaker's current track is our stream. If it can't say, it's assumed to be, since
@@ -140,46 +254,108 @@ fn took_over(renderer: &Renderer, url: &str) -> bool {
     false
 }
 
-/// Starts a network speaker playing the hub, as a never-ending WAV stream. Returns the link and
-/// the speaker's volume.
-pub fn connect_network(
+fn or_default(text: &str) -> String {
+    if text.is_empty() { "AirTandem".to_owned() } else { text.to_owned() }
+}
+
+fn airplay_metadata(track: &NowPlaying) -> airtandem_airplay::Metadata {
+    airtandem_airplay::Metadata {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        artwork: track.artwork.clone(),
+    }
+}
+
+/// Starts a UPnP speaker playing the hub. Returns the link and the speaker's volume.
+fn connect_upnp(
     renderer: Renderer,
     hub: Arc<Hub>,
     delay_ms: u32,
-    title: &str,
-) -> Result<(NetworkLink, Option<u8>), String> {
-    let relay = Relay::start(renderer.address).map_err(|e| format!("couldn't start serving audio: {e}"))?;
-    let closers: Arc<Mutex<Vec<TapCloser>>> = Arc::default();
-    let opened = Arc::clone(&closers);
-    let open: Open = Arc::new(move || {
-        let tap = hub.tap(delay_ms);
-        opened.lock().unwrap_or_else(PoisonError::into_inner).push(tap.closer());
-        Ok(Body { reader: Box::new(WavStream::new(tap)), length: None })
-    });
-    let url = relay.publish("audio/wav", "wav", open).map_err(|e| e.to_string())?;
-    let link = NetworkLink { renderer, url, relay, closers };
+    track: &NowPlaying,
+) -> Result<(Link, Option<u8>), String> {
+    let served = Served::start(renderer.address, hub, delay_ms)?;
+    let link = NetworkLink { renderer, served };
     let metadata = Metadata {
-        title: title.to_owned(),
-        artist: "AirTandem".into(),
+        title: or_default(&track.title),
+        artist: or_default(&track.artist),
+        album: track.album.clone(),
         content_type: "audio/wav".into(),
         ..Metadata::default()
     };
-    let didl = metadata.didl(&link.url);
+    let didl = metadata.didl(link.url());
     // A speaker busy with another source, such as AirPlay, sometimes ignores the first request
     // or refuses it while it lets go, so a second try follows.
     let mut tries = 0;
     loop {
         tries += 1;
-        let started = link.renderer.set_uri(&link.url, &didl).and_then(|()| link.renderer.play());
+        let started = link.renderer.set_uri(link.url(), &didl).and_then(|()| link.renderer.play());
         match started {
-            Ok(()) if took_over(&link.renderer, &link.url) => break,
+            Ok(()) if took_over(&link.renderer, link.url()) => break,
             Ok(()) if tries >= 2 => return Err("it didn't start playing".into()),
             Err(error) if tries >= 2 => return Err(error.to_string()),
             _ => std::thread::sleep(std::time::Duration::from_secs(2)),
         }
     }
     let volume = link.renderer.volume();
-    Ok((link, volume))
+    Ok((Link::Upnp(Box::new(link)), volume))
+}
+
+fn connect_cast(
+    device: &CastDevice,
+    hub: Arc<Hub>,
+    delay_ms: u32,
+    track: &NowPlaying,
+) -> Result<(Link, Option<u8>), String> {
+    let served = Served::start(IpAddr::V4(device.address), hub, delay_ms)?;
+    let metadata = airtandem_cast::Metadata {
+        title: or_default(&track.title),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        image_url: None,
+    };
+    let session =
+        airtandem_cast::Session::start(device, &served.url, "audio/wav", &metadata).map_err(|e| e.to_string())?;
+    let volume = session.volume();
+    Ok((Link::Cast(Box::new(CastLink { session, _served: served })), volume))
+}
+
+pub enum ConnectError {
+    /// The AirPlay speaker wants a password, or a different one.
+    Password,
+    Failed(String),
+}
+
+/// Starts a network speaker playing the hub. Returns the link and, for speakers that keep their
+/// own, the speaker's volume.
+pub fn connect(
+    kind: Kind,
+    hub: Arc<Hub>,
+    saved: SpeakerSettings,
+    password: Option<String>,
+    track: &NowPlaying,
+) -> Result<(Link, Option<u8>), ConnectError> {
+    match kind {
+        Kind::Upnp(renderer) => connect_upnp(*renderer, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
+        Kind::Cast(device) => connect_cast(&device, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
+        Kind::AirPlay { device, fallback } => {
+            let tap = hub.tap(saved.delay_ms);
+            let closer = tap.closer();
+            let metadata = airplay_metadata(track);
+            match airtandem_airplay::Session::start(&device, tap, saved.volume, &metadata, password.as_deref()) {
+                Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
+                Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
+                Err(error) => {
+                    closer.close();
+                    let Some(renderer) = fallback else { return Err(ConnectError::Failed(error.to_string())) };
+                    tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
+                    connect_upnp(*renderer, hub, saved.delay_ms, track)
+                        .map_err(|upnp| ConnectError::Failed(format!("{error}, and over UPnP {upnp}")))
+                }
+            }
+        }
+        Kind::Local(_) => Err(ConnectError::Failed("this computer's speakers don't connect over the network".into())),
+    }
 }
 
 /// Starts a sound device on this computer playing the hub.

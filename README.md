@@ -7,10 +7,10 @@ It's written in Rust using [wxDragon](https://github.com/AllenDang/wxDragon).
 ## Features
 
 - Capture a single app and anything it starts, all system audio, or an input device. No driver is needed.
-- Play to UPnP and DLNA speakers, including Sonos, and to sound devices on this computer, including Bluetooth headphones.
+- Play to AirPlay speakers, Apple TVs and Macs, Google Cast devices, UPnP and DLNA speakers including Sonos, and sound devices on this computer including Bluetooth headphones.
+- Send track names, artists and cover art from common players such as Spotify, foobar2000, VLC, Winamp, iTunes, Apple Music and web browsers. Apps that don't say what's playing are sent by name.
 - Volume and delay for each speaker, so slower speakers can be lined up with faster ones.
-
-AirPlay and Google Cast speakers aren't supported yet. They're next.
+- Password-protected AirPlay speakers.
 
 AirTandem needs Windows 11, or Windows 10 build 20348 or later.
 
