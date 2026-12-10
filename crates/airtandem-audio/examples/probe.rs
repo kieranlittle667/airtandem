@@ -5,6 +5,15 @@
 fn main() {
     use airtandem_audio::{Hub, windows};
     println!("apps: {:?}", windows::apps());
+    for app in windows::apps().unwrap_or_default() {
+        let now = windows::now_playing(&app.name, app.pid, true);
+        let art = now.artwork.as_ref().map(|(kind, bytes)| format!("{kind}, {} bytes", bytes.len()));
+        println!(
+            "  {}: {:?} / {:?} / {:?}, playing {:?}, art {art:?}",
+            app.name, now.title, now.artist, now.album, now.playing
+        );
+    }
+    println!("system: {:?}", windows::system_now_playing(false).map(|n| n.describe()));
     println!("outputs: {:?}", windows::devices(windows::Direction::Output).map(|d| d.len()));
     println!("inputs: {:?}", windows::devices(windows::Direction::Input).map(|d| d.len()));
     let source = match std::env::args().nth(1).and_then(|p| p.parse().ok()) {

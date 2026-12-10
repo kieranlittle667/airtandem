@@ -1,0 +1,15 @@
+[package]
+name = "airtandem-mdns"
+description = "Finds speakers that announce themselves with multicast DNS, such as Google Cast and AirPlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mdns-sd = "0.13"
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -126,6 +126,20 @@ pub fn still_ours(renderer: &Renderer, url: &str) -> Option<bool> {
     Some(renderer.state().ok()? != TransportState::Stopped)
 }
 
+/// Waits up to eight seconds for a speaker to load our stream.
+fn took_over(renderer: &Renderer, url: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if renderer.position().is_ok_and(|p| p.uri == url)
+            && renderer.state().is_ok_and(|s| s != TransportState::Stopped)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
 /// Starts a network speaker playing the hub, as a never-ending WAV stream. Returns the link and
 /// the speaker's volume.
 pub fn connect_network(
@@ -150,8 +164,20 @@ pub fn connect_network(
         content_type: "audio/wav".into(),
         ..Metadata::default()
     };
-    link.renderer.set_uri(&link.url, &metadata.didl(&link.url)).map_err(|e| e.to_string())?;
-    link.renderer.play().map_err(|e| e.to_string())?;
+    let didl = metadata.didl(&link.url);
+    // A speaker busy with another source, such as AirPlay, sometimes ignores the first request
+    // or refuses it while it lets go, so a second try follows.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let started = link.renderer.set_uri(&link.url, &didl).and_then(|()| link.renderer.play());
+        match started {
+            Ok(()) if took_over(&link.renderer, &link.url) => break,
+            Ok(()) if tries >= 2 => return Err("it didn't start playing".into()),
+            Err(error) if tries >= 2 => return Err(error.to_string()),
+            _ => std::thread::sleep(std::time::Duration::from_secs(2)),
+        }
+    }
     let volume = link.renderer.volume();
     Ok((link, volume))
 }

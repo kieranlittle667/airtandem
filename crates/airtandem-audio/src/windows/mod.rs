@@ -2,11 +2,13 @@
 
 mod capture;
 mod devices;
+mod nowplaying;
 mod render;
 mod sessions;
 
 pub use capture::{Capture, Source};
 pub use devices::{Device, Direction, devices};
+pub use nowplaying::{NowPlaying, from_title, now_playing, system_now_playing};
 pub use render::{Gain, LocalOutput};
 pub use sessions::{AudioApp, apps};
 
