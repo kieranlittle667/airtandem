@@ -11,6 +11,7 @@ use airtandem_audio::{
 };
 
 fn main() {
+    tracing_subscriber::fmt().with_env_filter("debug").with_writer(std::io::stderr).init();
     let mut args = std::env::args().skip(1);
     let wanted = args.next().expect("give a speaker name");
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);

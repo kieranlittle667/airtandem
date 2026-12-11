@@ -47,8 +47,14 @@ impl AirPlayDevice {
         ["AppleTV", "AudioAccessory", "Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
     }
 
-    /// The versions to try, best first.
+    /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1 or 2 forces one, for
+    /// testing.
     fn versions(&self) -> Vec<Version> {
+        match std::env::var("AIRTANDEM_AIRPLAY_VERSION").as_deref() {
+            Ok("1") => return vec![Version::One],
+            Ok("2") => return vec![Version::Two],
+            _ => {}
+        }
         match (self.plain_audio, self.airplay2) {
             (true, true) if self.is_apple() => vec![Version::Two, Version::One],
             (true, _) | (false, false) => vec![Version::One],
