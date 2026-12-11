@@ -10,7 +10,7 @@ fn main() {
     let names: Vec<String> = args.collect();
     let renderers: Vec<_> = airtandem_upnp::discover(Duration::from_secs(4))
         .into_iter()
-        .filter(|r| names.iter().any(|n| *n == r.name))
+        .filter(|r| names.contains(&r.name))
         .collect();
     println!("watching {}", renderers.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
     let started = Instant::now();
