@@ -1,6 +1,6 @@
 //! Streaming live audio to AirPlay receivers.
 //!
-//! Receivers that take unencrypted audio get AirPlay 1: raw 16-bit PCM over RTP, controlled over
+//! Receivers that take unencrypted audio get AirPlay 1: uncompressed ALAC over RTP, controlled over
 //! RTSP, with an optional password. Receivers that insist on AirPlay 2, such as Apple TVs and
 //! Macs, get transient pairing, which works when they're set to let anyone on the network play.
 //! The protocol details follow pyatv and RAOP-Player.
@@ -282,8 +282,6 @@ impl Drop for Background {
 struct Setup {
     rtsp: Rtsp,
     sockets: Sockets,
-    clock: Arc<stream::PreparedClock>,
-    start: stream::Start,
     heard: Arc<Mutex<Instant>>,
     ports: Ports,
     cipher: Option<AudioCipher>,
@@ -294,14 +292,11 @@ fn parse_transport(header: &str, name: &str) -> Option<u16> {
     header.split(';').find_map(|part| part.trim().strip_prefix(&format!("{name}="))?.parse().ok())
 }
 
-fn begin(device: &AirPlayDevice) -> Result<(Rtsp, Sockets, Arc<stream::PreparedClock>, stream::Start)> {
+fn begin(device: &AirPlayDevice) -> Result<(Rtsp, Sockets)> {
     let rtsp = Rtsp::connect(SocketAddr::from((device.address, device.port)))
         .map_err(|e| Error::Failed(format!("couldn't reach the speaker: {e}")))?;
     let sockets = Sockets::bind(rtsp.local).map_err(|e| Error::Failed(format!("couldn't open a port: {e}")))?;
-    let mut ssrc = [0u8; 4];
-    let _ = getrandom::fill(&mut ssrc);
-    let (clock, start) = Streamer::prepare(u32::from_le_bytes(ssrc));
-    Ok((rtsp, sockets, clock, start))
+    Ok((rtsp, sockets))
 }
 
 fn start_timing(sockets: &Sockets) -> Result<(Background, Arc<Mutex<Instant>>)> {
@@ -311,7 +306,7 @@ fn start_timing(sockets: &Sockets) -> Result<(Background, Arc<Mutex<Instant>>)> 
 }
 
 fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
-    let (mut rtsp, sockets, clock, start) = begin(device)?;
+    let (mut rtsp, sockets) = begin(device)?;
     let (local, remote) = (rtsp.local, rtsp.remote);
     let response = rtsp.request("OPTIONS", Some("*"), &[], None, password)?;
     // Some receivers only ask for the password at ANNOUNCE, so don't give up on OPTIONS yet.
@@ -320,7 +315,7 @@ fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
     }
     let sdp = format!(
         "v=0\r\no=AirTandem {id} 0 IN IP4 {local}\r\ns=AirTandem\r\nc=IN IP4 {remote}\r\nt=0 0\r\nm=audio 0 RTP/AVP 96\r\n\
-         a=rtpmap:96 L16/44100/2\r\na=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n",
+         a=rtpmap:96 AppleLossless\r\na=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n",
         id = rtsp.session_id
     );
     let response = rtsp.request("ANNOUNCE", None, &[], Some(("application/sdp", sdp.as_bytes())), password)?;
@@ -341,8 +336,6 @@ fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
     Ok(Setup {
         rtsp,
         sockets,
-        clock,
-        start,
         heard,
         ports: Ports {
             audio: SocketAddr::from((device.address, audio_port)),
@@ -457,7 +450,7 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
 }
 
 fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
-    let (mut rtsp, sockets, clock, start) = begin(device)?;
+    let (mut rtsp, sockets) = begin(device)?;
     let pairing_headers = [("X-Apple-HKP", "4".to_owned()), ("Connection", "keep-alive".to_owned())];
     // Older receivers don't know this, and that's fine.
     let _ = rtsp.request("POST", Some("/pair-pin-start"), &pairing_headers, None, None);
@@ -502,10 +495,11 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
 
     let audio_key = derive_key(&shared, "Events-Salt", "Events-Write-Encryption-Key");
     let mut stream = plist::Dictionary::new();
-    stream.insert("audioFormat".into(), 0x800u64.into());
+    // ALAC at 44,100 Hz, 16 bits, stereo.
+    stream.insert("audioFormat".into(), 0x40000u64.into());
     stream.insert("audioMode".into(), "default".into());
     stream.insert("controlPort".into(), u64::from(sockets.control_port()).into());
-    stream.insert("ct".into(), 1u64.into());
+    stream.insert("ct".into(), 2u64.into());
     stream.insert("isMedia".into(), true.into());
     stream.insert("latencyMax".into(), 88_200u64.into());
     stream.insert("latencyMin".into(), 11_025u64.into());
@@ -532,8 +526,6 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
     Ok(Setup {
         rtsp,
         sockets,
-        clock,
-        start,
         heard,
         ports: Ports {
             audio: SocketAddr::from((device.address, audio_port)),
@@ -596,17 +588,28 @@ impl Session {
         metadata: &Metadata,
         password: Option<&str>,
     ) -> Result<Self> {
-        let Setup { rtsp, sockets, clock, start, heard, ports, cipher, background } = setup;
+        let Setup { mut rtsp, sockets, heard, ports, cipher, background } = setup;
+        // As pyatv does: the clock starts now, the receiver is told to record and where the
+        // stream begins, and only then does audio go out. Audio sent before RECORD is dropped,
+        // and a receiver still waiting for the first packet it was promised plays nothing.
+        let (clock, start) = Streamer::prepare(rtsp.session_id);
+        let mut headers: Vec<(&str, String)> = rtsp.session.iter().map(|s| ("Session", s.clone())).collect();
+        headers.push(("Range", "npt=0-".to_owned()));
+        headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
+        let response = rtsp.request("RECORD", None, &headers, None, password)?;
+        check(&response, "playback")?;
+        match rtsp.request("FLUSH", None, &headers, None, password) {
+            Ok(response) if !(200..300).contains(&response.status) => {
+                debug!("the speaker answered FLUSH with {}", response.status);
+            }
+            Ok(_) => {}
+            Err(e) => debug!("FLUSH failed: {e}"),
+        }
         let control_socket = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
         let streamer = Streamer::start(&clock, tap, control_socket, &ports, cipher, heard)
             .map_err(|e| Error::Failed(format!("couldn't start the audio: {e}")))?;
         let active_remote = rtsp.active_remote;
         let mut control = Control { rtsp, streamer, version, password: password.map(str::to_owned) };
-        let mut headers = control.session_headers();
-        headers.push(("Range", "npt=0-".to_owned()));
-        headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
-        let response = control.rtsp.request("RECORD", None, &headers, None, password)?;
-        check(&response, "playback")?;
         if let Some(volume) = volume
             && let Err(e) = control.set_volume(volume)
         {

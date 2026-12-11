@@ -75,6 +75,54 @@ impl AudioCipher {
     }
 }
 
+/// Writes bits from the most significant end, as ALAC frames are read.
+struct Bits {
+    bytes: Vec<u8>,
+    used: u32,
+}
+
+impl Bits {
+    fn with_capacity(bytes: usize) -> Self {
+        Self { bytes: Vec::with_capacity(bytes), used: 0 }
+    }
+
+    fn write(&mut self, value: u32, count: u32) {
+        for bit in (0..count).rev() {
+            if self.used.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if (value >> bit) & 1 == 1 {
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= 0x80 >> (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+}
+
+/// An uncompressed ALAC frame of interleaved stereo samples: a channel pair element marked as
+/// not compressed, the samples as 16-bit big-endian values, then the end tag. A frame of other
+/// than the agreed 352 frames says how many it has.
+pub fn alac_frame(samples: &[i16]) -> Vec<u8> {
+    let frames = (samples.len() / 2) as u32;
+    let mut bits = Bits::with_capacity(samples.len() * 2 + 8);
+    bits.write(1, 3); // a channel pair element
+    bits.write(0, 4); // element instance
+    bits.write(0, 12); // unused
+    let partial = frames != FRAMES_PER_PACKET;
+    bits.write(u32::from(partial), 1);
+    bits.write(0, 2); // no bytes shifted
+    bits.write(1, 1); // not compressed
+    if partial {
+        bits.write(frames, 32);
+    }
+    for sample in samples {
+        bits.write(u32::from(*sample as u16), 16);
+    }
+    bits.write(7, 3); // the end tag
+    bits.bytes
+}
+
 /// Where everything goes, once the receiver has said.
 pub struct Ports {
     pub audio: SocketAddr,
@@ -294,7 +342,8 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         header[4..8].copy_from_slice(&rtp_time.to_be_bytes());
         header[8..12].copy_from_slice(&shared.ssrc.to_be_bytes());
         // 16-bit samples, big-endian, as L16 is defined.
-        let mut payload: Vec<u8> = samples.iter().flat_map(|s| to_i16(*s).to_be_bytes()).collect();
+        // Uncompressed ALAC, which every receiver plays. Some that say they take PCM play nothing.
+        let mut payload = alac_frame(&samples.iter().map(|s| to_i16(*s)).collect::<Vec<_>>());
         if let Some(cipher) = &mut cipher {
             cipher.seal(&header, &mut payload);
         }
@@ -377,6 +426,22 @@ mod tests {
     fn now_is_after_2020() {
         // 2020-01-01 in NTP seconds.
         assert!(ntp_now() >> 32 > 3_786_825_600);
+    }
+
+    #[test]
+    fn alac_frames_hold_samples_uncompressed() {
+        let samples = vec![0x1234i16; FRAMES_PER_PACKET as usize * 2];
+        let frame = alac_frame(&samples);
+        // 23 bits of header, 16 bits a sample, 3 bits of end tag, rounded up to whole bytes.
+        assert_eq!(frame.len(), (23 + 16 * samples.len() + 3).div_ceil(8));
+        // 001 0000 000000000000 0 00 1: a channel pair, full length, not compressed.
+        assert_eq!(&frame[..2], &[0x20, 0x00]);
+        assert_eq!(frame[2] & 0xfe, 0x02);
+        // The first sample starts on the last bit of the third byte.
+        assert_eq!(frame[2] & 1, 0);
+        assert_eq!(frame[3], 0x24);
+        // A short frame says how many frames it has.
+        assert!(alac_frame(&[1, 2]).len() > 4 + 4);
     }
 
     #[test]
