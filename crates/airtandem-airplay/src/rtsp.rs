@@ -76,15 +76,13 @@ impl Rtsp {
         stream.set_write_timeout(Some(TIMEOUT))?;
         stream.set_nodelay(true)?;
         let local = stream.local_addr()?.ip();
-        let mut id = [0u8; 8];
-        let _ = getrandom::fill(&mut id);
         Ok(Self {
             stream,
             cipher: None,
             received: Vec::new(),
             cseq: 0,
             session_id: random_u32(),
-            dacp_id: id.iter().map(|b| format!("{b:02X}")).collect(),
+            dacp_id: crate::remote::dacp_id().to_owned(),
             active_remote: random_u32(),
             local,
             remote: address.ip(),

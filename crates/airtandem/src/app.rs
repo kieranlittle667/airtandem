@@ -2,16 +2,18 @@
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
     time::Duration,
 };
 
+use airtandem_airplay::remote::{Remote, RemoteCommand};
 use airtandem_audio::{
     Hub,
-    windows::{self as audio, Capture, Direction, NowPlaying, Source},
+    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Source},
 };
 use wx_utils::{menu_label, post_to_ui, window_geometry};
 use wxdragon::prelude::*;
@@ -79,6 +81,11 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
+    /// Takes play, pause and volume requests from AirPlay speakers.
+    remote: Option<Remote>,
+    /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
+    /// only obeys speakers AirTandem is playing to.
+    remotes: Arc<Mutex<HashSet<u32>>>,
     /// Stopped before the window goes, since a tick for a destroyed window crashes.
     timer: Option<Timer<Frame>>,
 }
@@ -199,6 +206,8 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
+                remote: None,
+                remotes: Arc::default(),
                 timer: None,
             }),
         });
@@ -210,8 +219,73 @@ impl App {
         );
         app.frame.show(true);
         app.refresh_sources();
+        app.start_remote();
         app.list.set_focus();
         app
+    }
+
+    /// Starts listening for AirPlay speakers' play, pause and volume buttons.
+    fn start_remote(&self) {
+        let remotes = Arc::clone(&self.state.borrow().remotes);
+        let handler = Arc::new(move |command: RemoteCommand, remote: u32| {
+            let known = remotes.lock().unwrap_or_else(PoisonError::into_inner).contains(&remote);
+            if known {
+                post_to_ui(move || with_app(|app| app.remote_command(command, remote)));
+            }
+            known
+        });
+        match Remote::start(handler) {
+            Ok(remote) => self.state.borrow_mut().remote = Some(remote),
+            Err(error) => tracing::warn!(%error, "couldn't start remote control for AirPlay speakers"),
+        }
+    }
+
+    /// A button pressed on an AirPlay speaker.
+    fn remote_command(&self, command: RemoteCommand, remote: u32) {
+        let index = self
+            .state
+            .borrow()
+            .speakers
+            .iter()
+            .position(|s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remote == remote));
+        let Some(index) = index else { return };
+        let media = match command {
+            RemoteCommand::PlayPause => MediaCommand::PlayPause,
+            RemoteCommand::Play => MediaCommand::Play,
+            RemoteCommand::Pause => MediaCommand::Pause,
+            RemoteCommand::Stop => MediaCommand::Stop,
+            RemoteCommand::Next => MediaCommand::Next,
+            RemoteCommand::Previous => MediaCommand::Previous,
+            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Mute => {
+                let (id, current) = {
+                    let state = self.state.borrow();
+                    let id = state.speakers[index].id.clone();
+                    let volume = state.settings.speaker(&id).volume;
+                    (id, volume)
+                };
+                let volume = match command {
+                    RemoteCommand::VolumeUp => current.saturating_add(5).min(100),
+                    RemoteCommand::VolumeDown => current.saturating_sub(5),
+                    _ => 0,
+                };
+                self.set_speaker_volume(index, volume);
+                if self.selected_id().as_deref() == Some(id.as_str()) {
+                    self.volume.set_value(i32::from(volume));
+                }
+                return;
+            }
+        };
+        let app = match self.track_source() {
+            TrackSource::App { name, .. } => Some(name),
+            TrackSource::System => None,
+            // An input has no app to control.
+            TrackSource::Unknown => return,
+        };
+        let _ = thread::Builder::new().name("control".into()).spawn(move || {
+            if !audio::control(app.as_deref(), media) {
+                tracing::debug!(?media, "the source didn't take a command from a speaker");
+            }
+        });
     }
 
     fn bind(&self) {
@@ -666,6 +740,10 @@ impl App {
 
     fn set_volume(&self, volume: u8) {
         let Some(index) = self.selected() else { return };
+        self.set_speaker_volume(index, volume);
+    }
+
+    fn set_speaker_volume(&self, index: usize, volume: u8) {
         {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
@@ -721,6 +799,18 @@ impl App {
 
     fn tick(&self) {
         self.send_volumes();
+        {
+            let state = self.state.borrow();
+            let on: HashSet<u32> = state
+                .speakers
+                .iter()
+                .filter_map(|s| match &s.state {
+                    Power::On(Link::AirPlay(session)) => Some(session.active_remote),
+                    _ => None,
+                })
+                .collect();
+            *state.remotes.lock().unwrap_or_else(PoisonError::into_inner) = on;
+        }
         let (check, track) = {
             let mut state = self.state.borrow_mut();
             state.ticks = state.ticks.wrapping_add(1);
@@ -885,6 +975,8 @@ impl App {
         let timer = self.state.borrow_mut().timer.take();
         drop(timer);
         APP.with_borrow_mut(|slot| *slot = None);
+        let remote = self.state.borrow_mut().remote.take();
+        drop(remote);
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {
             let mut state = self.state.borrow_mut();

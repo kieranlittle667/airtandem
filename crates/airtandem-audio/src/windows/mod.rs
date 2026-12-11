@@ -8,7 +8,7 @@ mod sessions;
 
 pub use capture::{Capture, Source};
 pub use devices::{Device, Direction, devices};
-pub use nowplaying::{NowPlaying, from_title, now_playing, system_now_playing};
+pub use nowplaying::{MediaCommand, NowPlaying, control, from_title, now_playing, system_now_playing};
 pub use render::{Gain, LocalOutput};
 pub use sessions::{AudioApp, apps};
 

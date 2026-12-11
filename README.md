@@ -11,6 +11,7 @@ It's written in Rust using [wxDragon](https://github.com/AllenDang/wxDragon).
 - Send track names, artists and cover art from common players such as Spotify, foobar2000, VLC, Winamp, iTunes, Apple Music and web browsers. Apps that don't say what's playing are sent by name.
 - Volume and delay for each speaker, so slower speakers can be lined up with faster ones.
 - Password-protected AirPlay speakers.
+- Play, pause and skip from an AirPlay speaker's own buttons or app.
 
 AirTandem needs Windows 11, or Windows 10 build 20348 or later.
 

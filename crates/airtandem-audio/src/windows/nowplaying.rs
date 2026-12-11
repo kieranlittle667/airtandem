@@ -112,20 +112,81 @@ fn image_type(bytes: &[u8]) -> &'static str {
 }
 
 /// The app's media session, or for `None` whichever session Windows thinks is current.
-fn from_sessions(app: Option<&str>, with_artwork: bool) -> Option<NowPlaying> {
+/// The media session for `app`, or the one Windows thinks is current.
+fn find_session(app: Option<&str>) -> Option<Session> {
     let manager = Manager::RequestAsync().ok()?.join().ok()?;
     match app {
-        None => read_session(&manager.GetCurrentSession().ok()?, with_artwork),
+        None => manager.GetCurrentSession().ok(),
         Some(app) => {
             let sessions = manager.GetSessions().ok()?;
-            let matching: Vec<Session> = sessions.into_iter().filter(|s| session_matches(s, app)).collect();
+            let mut matching: Vec<Session> = sessions.into_iter().filter(|s| session_matches(s, app)).collect();
             // A browser can have several; a playing one is the likelier.
-            let playing = matching.iter().find(|s| {
+            let playing = matching.iter().position(|s| {
                 s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|status| status == Status::Playing)
             });
-            read_session(playing.or(matching.first())?, with_artwork)
+            let index = playing.unwrap_or(0);
+            (index < matching.len()).then(|| matching.swap_remove(index))
         }
     }
+}
+
+fn from_sessions(app: Option<&str>, with_artwork: bool) -> Option<NowPlaying> {
+    read_session(&find_session(app)?, with_artwork)
+}
+
+/// What a speaker's remote can ask the source to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+}
+
+/// Asks an app to play, pause or skip, through its media session. `app` is its program name
+/// without `.exe`, or `None` for whichever app Windows thinks is current. Apps without a media
+/// session get the matching media key, which Windows passes to whichever app takes them.
+pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
+    let _com = Com::init();
+    let key = app.map(str::to_lowercase);
+    if let Some(session) = find_session(key.as_deref()) {
+        let operation = match command {
+            MediaCommand::PlayPause => session.TryTogglePlayPauseAsync(),
+            MediaCommand::Play => session.TryPlayAsync(),
+            MediaCommand::Pause => session.TryPauseAsync(),
+            MediaCommand::Stop => session.TryStopAsync(),
+            MediaCommand::Next => session.TrySkipNextAsync(),
+            MediaCommand::Previous => session.TrySkipPreviousAsync(),
+        };
+        if operation.and_then(|o| o.join()).unwrap_or(false) {
+            return true;
+        }
+    }
+    press_media_key(command)
+}
+
+fn press_media_key(command: MediaCommand) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+        VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+    };
+    let key: VIRTUAL_KEY = match command {
+        // There are no separate play and pause keys.
+        MediaCommand::PlayPause | MediaCommand::Play | MediaCommand::Pause => VK_MEDIA_PLAY_PAUSE,
+        MediaCommand::Stop => VK_MEDIA_STOP,
+        MediaCommand::Next => VK_MEDIA_NEXT_TRACK,
+        MediaCommand::Previous => VK_MEDIA_PREV_TRACK,
+    };
+    let input = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    let inputs = [input(KEYBD_EVENT_FLAGS(0)), input(KEYEVENTF_KEYUP)];
+    // SAFETY: `inputs` is a valid array of keyboard inputs, and the size given is that of INPUT.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == 2
 }
 
 /// The titles of a process's visible top-level windows.

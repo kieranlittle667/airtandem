@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 
 /// One device offering a service, such as `_googlecast._tcp.local.`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,4 +59,33 @@ pub fn browse(service: &str, wait: Duration) -> Vec<Found> {
     let _ = daemon.stop_browse(service);
     let _ = daemon.shutdown();
     found
+}
+
+/// A service this computer announces, for as long as this is kept.
+pub struct Registration {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(done) = self.daemon.unregister(&self.fullname) {
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
+        let _ = self.daemon.shutdown();
+    }
+}
+
+/// Announces `instance` as a `service` on `port` of this computer, with the given TXT entries.
+pub fn register(service: &str, instance: &str, port: u16, txt: &[(&str, &str)]) -> Option<Registration> {
+    let daemon = ServiceDaemon::new().ok()?;
+    let host = format!("{}.local.", instance.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
+    let info = ServiceInfo::new(service, instance, &host, "", port, txt).ok()?.enable_addr_auto();
+    let fullname = info.get_fullname().to_owned();
+    if let Err(error) = daemon.register(info) {
+        tracing::warn!(%error, "couldn't announce {service}");
+        let _ = daemon.shutdown();
+        return None;
+    }
+    Some(Registration { daemon, fullname })
 }

@@ -11,6 +11,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Turning speakers on and off](#turning-speakers-on-and-off)
 - [Kinds of speaker](#kinds-of-speaker)
 - [What's playing](#whats-playing)
+- [Controlling playback from a speaker](#controlling-playback-from-a-speaker)
 - [Volume](#volume)
 - [Lining up speakers with a delay](#lining-up-speakers-with-a-delay)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -92,6 +93,19 @@ AirTandem can read what's playing from:
 
 If an app gives nothing, speakers show the app's name instead. For all system audio, AirTandem uses whichever app Windows shows in its media controls. Inputs have no track details.
 
+## Controlling playback from a speaker
+
+While an AirPlay speaker is on, its own play, pause, next and previous buttons, or those on its remote or app, control the source:
+
+- Apps that show their track in the Windows media controls are told directly.
+- Other apps get the matching media key, as if you'd pressed it on a keyboard. Most players respond to these.
+- For all system audio, the command goes to whichever app Windows shows in its media controls.
+- Inputs can't be controlled.
+
+A speaker's volume buttons change its volume in AirTandem, in steps of 5.
+
+UPnP, Google Cast and this computer's speakers can't send commands back.
+
 ## Volume
 
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
@@ -135,6 +149,5 @@ Warnings are logged to `airtandem.log` in that folder. To log more, set the `AIR
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
 - Apple TVs and Macs that only allow devices on the same Apple account, or that ask for an on-screen code, can't be used yet.
-- Speakers don't send play, pause or skip back to the app yet.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.

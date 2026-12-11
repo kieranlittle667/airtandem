@@ -6,6 +6,7 @@
 //! The protocol details follow pyatv and RAOP-Player.
 
 pub mod pairing;
+pub mod remote;
 mod rtsp;
 mod stream;
 
@@ -551,6 +552,8 @@ pub struct Session {
     thread: Option<JoinHandle<()>>,
     /// 1 or 2.
     pub version: u8,
+    /// The number this receiver's remote control requests carry.
+    pub active_remote: u32,
 }
 
 impl Session {
@@ -596,6 +599,7 @@ impl Session {
         let control_socket = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
         let streamer = Streamer::start(&clock, tap, control_socket, &ports, cipher, heard)
             .map_err(|e| Error::Failed(format!("couldn't start the audio: {e}")))?;
+        let active_remote = rtsp.active_remote;
         let mut control = Control { rtsp, streamer, version, password: password.map(str::to_owned) };
         let mut headers = control.session_headers();
         headers.push(("Range", "npt=0-".to_owned()));
@@ -627,7 +631,7 @@ impl Session {
                 })
                 .map_err(|e| Error::Failed(e.to_string()))?
         };
-        Ok(Self { commands, stop, alive, thread: Some(thread), version: version.number() })
+        Ok(Self { commands, stop, alive, thread: Some(thread), version: version.number(), active_remote })
     }
 
     /// Whether the receiver is still taking the audio.
