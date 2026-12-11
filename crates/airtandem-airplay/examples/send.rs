@@ -37,8 +37,13 @@ fn main() {
     let _capture = Capture::start(source, std::sync::Arc::clone(&hub)).expect("couldn't capture");
     let metadata = Metadata { title: track.title, artist: track.artist, album: track.album, artwork: track.artwork };
     let started = Instant::now();
-    let session = Session::start(&device, hub.tap(0), 40, &metadata, password.as_deref()).expect("couldn't start");
-    println!("AirPlay {} started after {:.1} s, volume 40", session.version, started.elapsed().as_secs_f32());
+    // The speaker keeps its own volume.
+    let session = Session::start(&device, hub.tap(0), None, &metadata, password.as_deref()).expect("couldn't start");
+    println!(
+        "AirPlay {} started after {:.1} s, at the speaker's own volume",
+        session.version,
+        started.elapsed().as_secs_f32()
+    );
     while started.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_secs(2));
         println!("{:>3} s: {}", started.elapsed().as_secs(), if session.is_playing() { "playing" } else { "stopped" });

@@ -111,7 +111,7 @@ UPnP, Google Cast and this computer's speakers can't send commands back.
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
 
 - For UPnP and Google Cast speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
-- For AirPlay speakers, AirTandem sets the volume when the speaker turns on, and remembers it between runs. You can set it before turning the speaker on.
+- AirPlay speakers can't tell AirTandem their volume, so AirTandem leaves it alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. After that, AirTandem remembers the volume and sets it each time the speaker turns on. The speaker's own volume buttons only work in AirTandem once it knows the volume.
 - For speakers on this computer, AirTandem sets the level itself, and remembers it between runs. The Windows volume still applies as well.
 
 ## Lining up speakers with a delay

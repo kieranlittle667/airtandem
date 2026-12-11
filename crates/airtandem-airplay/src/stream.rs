@@ -261,7 +261,13 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
     let began = Instant::now();
     let mut frames_sent: u64 = 0;
     let mut first = true;
+    // For the debug log: the loudest sample and how many packets the source couldn't fill.
+    let (mut peak, mut short, mut packets, mut reported) = (0.0f32, 0u32, 0u32, Instant::now());
     while !shared.stop.load(Ordering::Acquire) {
+        if reported.elapsed() >= Duration::from_secs(5) {
+            tracing::debug!(peak, short, packets, "audio sent in the last 5 seconds");
+            (peak, short, packets, reported) = (0.0, 0, 0, Instant::now());
+        }
         let due = began.elapsed().as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000;
         if frames_sent + u64::from(FRAMES_PER_PACKET) > due {
             thread::sleep(Duration::from_millis(2));
@@ -273,6 +279,11 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         }
         let got = tap.take(&mut samples);
         samples[got..].fill(0.0);
+        packets += 1;
+        if got < samples.len() {
+            short += 1;
+        }
+        peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
 
         let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed);
         let rtp_time = shared.rtp_time();
@@ -335,6 +346,7 @@ fn control_loop(shared: &Shared, socket: &UdpSocket, to: SocketAddr) {
         }
         let lost = u16::from_be_bytes([request[4], request[5]]);
         let how_many = u16::from_be_bytes([request[6], request[7]]).min(64);
+        tracing::debug!(lost, how_many, "the speaker asked for packets again");
         let backlog = shared.backlog.lock().unwrap_or_else(PoisonError::into_inner);
         for offset in 0..how_many {
             let sequence = lost.wrapping_add(offset);

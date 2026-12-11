@@ -557,12 +557,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Connects, starts the audio from `tap` and sets the volume (0 to 100). Tries AirPlay 2 or 1
+    /// Connects and starts the audio from `tap`. A volume (0 to 100) is only sent if one is given;
+    /// otherwise the receiver keeps its own. Tries AirPlay 2 or 1
     /// as the receiver suits, then the other if the first fails.
     pub fn start(
         device: &AirPlayDevice,
         tap: Tap,
-        volume: u8,
+        volume: Option<u8>,
         metadata: &Metadata,
         password: Option<&str>,
     ) -> Result<Self> {
@@ -591,7 +592,7 @@ impl Session {
         setup: Setup,
         tap: Tap,
         version: Version,
-        volume: u8,
+        volume: Option<u8>,
         metadata: &Metadata,
         password: Option<&str>,
     ) -> Result<Self> {
@@ -606,7 +607,9 @@ impl Session {
         headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
         let response = control.rtsp.request("RECORD", None, &headers, None, password)?;
         check(&response, "playback")?;
-        if let Err(e) = control.set_volume(volume) {
+        if let Some(volume) = volume
+            && let Err(e) = control.set_volume(volume)
+        {
             warn!("couldn't set the volume: {e}");
         }
         if *metadata != Metadata::default()

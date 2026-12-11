@@ -22,8 +22,16 @@ fn main() {
     };
     let settings = Settings::load(&dir);
     let level = std::env::var("AIRTANDEM_LOG").ok().and_then(|l| l.parse().ok()).unwrap_or(logkeeper::Level::Warn);
-    let _log =
-        Logkeeper::new(&dir, "airtandem").with_crates(["airtandem", "airtandem_audio", "airtandem_upnp"]).init(level);
+    let _log = Logkeeper::new(&dir, "airtandem")
+        .with_crates([
+            "airtandem",
+            "airtandem_airplay",
+            "airtandem_audio",
+            "airtandem_cast",
+            "airtandem_mdns",
+            "airtandem_upnp",
+        ])
+        .init(level);
 
     let started = wxdragon::main(move |_| {
         let window = app::App::open(settings, dir);

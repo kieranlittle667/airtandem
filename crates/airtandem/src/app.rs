@@ -34,6 +34,8 @@ const ID_FOLDER: i32 = 10_007;
 const ID_SOURCE: i32 = 10_008;
 
 const TICK_MS: i32 = 250;
+/// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
+const UNKNOWN_AIRPLAY_VOLUME: u8 = 20;
 /// Ticks between checks that network speakers are still playing our stream.
 const CHECK_TICKS: u32 = 20;
 const SEARCH_SECONDS: u64 = 4;
@@ -260,13 +262,18 @@ impl App {
                 let (id, current) = {
                     let state = self.state.borrow();
                     let id = state.speakers[index].id.clone();
-                    let volume = state.settings.speaker(&id).volume;
+                    let volume = state.settings.speaker(&id).airplay_volume;
                     (id, volume)
                 };
-                let volume = match command {
-                    RemoteCommand::VolumeUp => current.saturating_add(5).min(100),
-                    RemoteCommand::VolumeDown => current.saturating_sub(5),
-                    _ => 0,
+                let volume = match (command, current) {
+                    (RemoteCommand::Mute, _) => 0,
+                    (RemoteCommand::VolumeUp, Some(current)) => current.saturating_add(5).min(100),
+                    (RemoteCommand::VolumeDown, Some(current)) => current.saturating_sub(5),
+                    // Without a volume to step from, a guess could be far louder than now.
+                    _ => {
+                        tracing::debug!("ignoring a volume button, as this speaker's volume isn't known");
+                        return;
+                    }
                 };
                 self.set_speaker_volume(index, volume);
                 if self.selected_id().as_deref() == Some(id.as_str()) {
@@ -539,7 +546,7 @@ impl App {
     fn row(&self, index: usize) -> Option<String> {
         let state = self.state.borrow();
         let speaker = state.speakers.get(index)?;
-        Some(speaker.row(state.settings.speaker(&speaker.id).volume))
+        Some(speaker.row(&state.settings.speaker(&speaker.id)))
     }
 
     fn refresh_rows(&self) {
@@ -581,11 +588,11 @@ impl App {
         let state = self.state.borrow();
         let speaker = &state.speakers[index];
         let saved = state.settings.speaker(&speaker.id);
-        let volume = speaker.shown_volume(saved.volume);
-        self.volume.enable(volume.is_some());
-        if let Some(volume) = volume {
-            self.volume.set_value(i32::from(volume));
-        }
+        let volume = speaker.shown_volume(&saved);
+        // An AirPlay speaker's volume can be set before it's known. The slider starts low, and
+        // nothing is sent until it's moved.
+        self.volume.enable(volume.is_some() || speaker.uses_airplay());
+        self.volume.set_value(i32::from(volume.unwrap_or(UNKNOWN_AIRPLAY_VOLUME)));
         self.delay.set_value(i32::try_from(saved.delay_ms).unwrap_or(0));
     }
 
@@ -748,13 +755,15 @@ impl App {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
             let speaker = &mut state.speakers[index];
-            let ours = speaker.kind.keeps_volume() && !matches!(speaker.state, Power::On(Link::Upnp(_)));
-            if ours {
+            if speaker.kind.keeps_volume() {
                 state.settings.speaker_mut(&speaker.id).volume = volume;
-                match &speaker.state {
-                    Power::On(Link::Local { gain, .. }) => gain.set(f32::from(volume) / 100.0),
-                    Power::On(Link::AirPlay(session)) => session.set_volume(volume),
-                    _ => {}
+                if let Power::On(Link::Local { gain, .. }) = &speaker.state {
+                    gain.set(f32::from(volume) / 100.0);
+                }
+            } else if speaker.uses_airplay() {
+                state.settings.speaker_mut(&speaker.id).airplay_volume = Some(volume);
+                if let Power::On(Link::AirPlay(session)) = &speaker.state {
+                    session.set_volume(volume);
                 }
             } else {
                 speaker.volume = Some(volume);

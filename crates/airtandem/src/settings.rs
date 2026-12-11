@@ -9,16 +9,19 @@ const FILE: &str = "settings.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeakerSettings {
-    /// From 0 to 100, for speakers on this computer and AirPlay ones. Other network speakers keep
-    /// their own.
+    /// From 0 to 100, for speakers on this computer. Network speakers keep their own.
     pub volume: u8,
+    /// An AirPlay speaker's volume, from 0 to 100, once someone has set it in AirTandem. Until
+    /// then the speaker keeps whatever volume it has, since AirPlay can't say what that is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airplay_volume: Option<u8>,
     /// How long to hold this speaker back, to line it up with slower ones.
     pub delay_ms: u32,
 }
 
 impl Default for SpeakerSettings {
     fn default() -> Self {
-        Self { volume: 100, delay_ms: 0 }
+        Self { volume: 100, airplay_volume: None, delay_ms: 0 }
     }
 }
 
@@ -89,6 +92,6 @@ mod tests {
     #[test]
     fn unknown_speakers_get_the_defaults() {
         let settings = Settings::default();
-        assert_eq!(settings.speaker("nothing"), SpeakerSettings { volume: 100, delay_ms: 0 });
+        assert_eq!(settings.speaker("nothing"), SpeakerSettings { volume: 100, airplay_volume: None, delay_ms: 0 });
     }
 }

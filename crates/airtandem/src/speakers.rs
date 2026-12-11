@@ -40,9 +40,9 @@ impl Kind {
         }
     }
 
-    /// Whether AirTandem keeps the volume itself, rather than asking the speaker for its own.
+    /// Whether AirTandem sets the level itself, rather than the speaker.
     pub fn keeps_volume(&self) -> bool {
-        matches!(self, Self::AirPlay { .. } | Self::Local(_))
+        matches!(self, Self::Local(_))
     }
 
     pub fn is_local(&self) -> bool {
@@ -85,24 +85,31 @@ impl Speaker {
         !matches!(self.state, State::Off)
     }
 
-    /// The volume to show: AirTandem's own for speakers it keeps it for, otherwise the speaker's.
-    pub fn shown_volume(&self, saved: u8) -> Option<u8> {
-        match &self.state {
-            // AirPlay that fell back to UPnP uses the speaker's own volume.
-            State::On(Link::Upnp(_)) => self.volume,
-            _ if self.kind.keeps_volume() => Some(saved),
-            _ => self.volume,
+    /// Whether this is an AirPlay speaker playing over AirPlay, or ready to.
+    pub fn uses_airplay(&self) -> bool {
+        matches!(self.kind, Kind::AirPlay { .. }) && !matches!(self.state, State::On(Link::Upnp(_)))
+    }
+
+    /// The volume to show, if it's known: AirTandem's own for this computer's speakers, the one
+    /// set in AirTandem for AirPlay speakers, otherwise the speaker's own.
+    pub fn shown_volume(&self, saved: &SpeakerSettings) -> Option<u8> {
+        if self.kind.keeps_volume() {
+            Some(saved.volume)
+        } else if self.uses_airplay() {
+            saved.airplay_volume
+        } else {
+            self.volume
         }
     }
 
     /// The row the speaker list shows.
-    pub fn row(&self, saved_volume: u8) -> String {
+    pub fn row(&self, saved: &SpeakerSettings) -> String {
         let place = match (&self.kind, &self.state) {
             // Say so when AirPlay didn't work and UPnP did instead.
             (Kind::AirPlay { .. }, State::On(Link::Upnp(_))) => "UPnP",
             (kind, _) => kind.describe(),
         };
-        match (&self.state, self.shown_volume(saved_volume)) {
+        match (&self.state, self.shown_volume(saved)) {
             (State::Off, _) => format!("{}, {place}, off", self.name),
             (State::Connecting, _) => format!("{}, {place}, connecting", self.name),
             (State::On(_), Some(volume)) => format!("{}, {place}, on, volume {volume}", self.name),
@@ -342,7 +349,8 @@ pub fn connect(
             let tap = hub.tap(saved.delay_ms);
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, saved.volume, &metadata, password.as_deref()) {
+            match airtandem_airplay::Session::start(&device, tap, saved.airplay_volume, &metadata, password.as_deref())
+            {
                 Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
