@@ -21,10 +21,10 @@ AirTandem needs Windows 11, or Windows 10 build 20348 or later.
 
 ## Download and use
 
+Download the latest version from the [releases page](https://github.com/kieranlittle667/airtandem/releases/latest). Unzip it anywhere and run `AirTandem.exe`. There's nothing to install.
+
 - [User guide](docs/guide.md) (also available by pressing F1 in AirTandem)
 - [Build from source](docs/building.md)
-
-There are no releases yet.
 
 ## Licence
 
