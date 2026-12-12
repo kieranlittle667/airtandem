@@ -12,6 +12,7 @@ It's written in Rust using [wxDragon](https://github.com/AllenDang/wxDragon).
 - Volume and delay for each speaker, so slower speakers can be lined up with faster ones.
 - Password-protected AirPlay speakers.
 - Play, pause and skip from an AirPlay speaker's own buttons or app.
+- Runs in the notification area, with global hotkeys for volume, play and pause, and showing the window.
 
 AirTandem needs Windows 11, or Windows 10 build 20348 or later.
 

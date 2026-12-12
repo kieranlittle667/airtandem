@@ -37,6 +37,9 @@ pub struct Settings {
     pub passwords: BTreeMap<String, String>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
+    /// Whether the system-wide shortcuts are turned off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hotkeys_off: bool,
 }
 
 impl Settings {

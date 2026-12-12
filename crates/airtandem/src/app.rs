@@ -20,6 +20,7 @@ use wxdragon::prelude::*;
 
 use crate::{
     help,
+    hotkeys::{self, Hotkey, Hotkeys},
     settings::Settings,
     speakers::{self, ConnectError, Kind, Link, Speaker, State as Power},
 };
@@ -32,6 +33,9 @@ const ID_SEARCH: i32 = 10_005;
 const ID_GUIDE: i32 = 10_006;
 const ID_FOLDER: i32 = 10_007;
 const ID_SOURCE: i32 = 10_008;
+const ID_HIDE: i32 = 10_009;
+const ID_HOTKEYS: i32 = 10_010;
+const ID_SHOW: i32 = 10_011;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -90,6 +94,10 @@ pub struct State {
     remotes: Arc<Mutex<HashSet<u32>>>,
     /// Stopped before the window goes, since a tick for a destroyed window crashes.
     timer: Option<Timer<Frame>>,
+    /// Shows the window again once it's hidden. Removed before the window goes, or the app
+    /// keeps running.
+    tray: Option<TaskBarIcon>,
+    hotkeys: Option<Hotkeys>,
 }
 
 pub struct App {
@@ -118,6 +126,8 @@ pub fn with_app(f: impl FnOnce(&Rc<App>)) {
 
 fn menu_bar() -> MenuBar {
     let file = Menu::builder().build();
+    file.append(ID_HIDE, &menu_label("Hide in the notification area", "Ctrl+H"), "", ItemKind::Normal);
+    file.append(ID_HOTKEYS, "Use global hotkeys", "", ItemKind::Check);
     file.append(ID_FOLDER, "Open settings folder", "", ItemKind::Normal);
     file.append(ID_EXIT, &menu_label("Exit", "Alt+F4"), "", ItemKind::Normal);
     let source = Menu::builder().build();
@@ -188,6 +198,7 @@ impl App {
 
         let saved = settings.window;
         let maximized = settings.maximized;
+        let hotkeys_on = !settings.hotkeys_off;
         let app = Rc::new(Self {
             frame,
             source,
@@ -211,6 +222,8 @@ impl App {
                 remote: None,
                 remotes: Arc::default(),
                 timer: None,
+                tray: None,
+                hotkeys: None,
             }),
         });
         APP.with_borrow_mut(|slot| *slot = Some(Rc::clone(&app)));
@@ -222,6 +235,8 @@ impl App {
         app.frame.show(true);
         app.refresh_sources();
         app.start_remote();
+        app.start_tray();
+        app.use_hotkeys(hotkeys_on, false);
         app.list.set_focus();
         app
     }
@@ -240,6 +255,142 @@ impl App {
             Ok(remote) => self.state.borrow_mut().remote = Some(remote),
             Err(error) => tracing::warn!(%error, "couldn't start remote control for AirPlay speakers"),
         }
+    }
+
+    /// The notification area icon. Clicking it, or pressing Enter on it, shows the window, and its
+    /// menu has the commands that make sense while the window is hidden.
+    fn start_tray(&self) {
+        let tray = TaskBarIcon::builder().with_tooltip("AirTandem").build();
+        let shown = tray_icon().is_some_and(|icon| tray.set_icon(&icon, "AirTandem"));
+        if !shown || !tray.is_icon_installed() {
+            tracing::warn!("couldn't put AirTandem's icon in the notification area");
+        }
+        let mut menu = Menu::builder().build();
+        menu.append(ID_SHOW, "Show AirTandem", "", ItemKind::Normal);
+        menu.append(ID_ALL_OFF, "Turn all speakers off", "", ItemKind::Normal);
+        menu.append_separator();
+        menu.append(ID_EXIT, "Exit", "", ItemKind::Normal);
+        tray.set_popup_menu(&mut menu);
+        tray.on_menu(|event| {
+            let id = event.get_id();
+            with_app(|app| app.command(id));
+        });
+        tray.on_left_up(|_| with_app(|app| app.show_window()));
+        tray.on_left_double_click(|_| with_app(|app| app.show_window()));
+        self.state.borrow_mut().tray = Some(tray);
+    }
+
+    /// Turns the global hotkeys on or off. `report` says whether to say so.
+    fn use_hotkeys(&self, on: bool, report: bool) {
+        // Released first, so they can be registered again.
+        let old = self.state.borrow_mut().hotkeys.take();
+        drop(old);
+        let mut taken = Vec::new();
+        if on {
+            let (keys, refused) = hotkeys::start(|hotkey| post_to_ui(move || with_app(|app| app.hotkey(hotkey))));
+            self.state.borrow_mut().hotkeys = Some(keys);
+            taken = refused;
+        }
+        self.state.borrow_mut().settings.hotkeys_off = !on;
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_HOTKEYS, on);
+        }
+        if !taken.is_empty() {
+            let keys: Vec<&str> = taken.iter().map(|h| h.keys()).collect();
+            tracing::warn!(?keys, "another app already uses some of the global hotkeys");
+            self.say(&format!("Another app already uses {}, so AirTandem can't.", keys.join(", ")));
+        } else if report {
+            self.say(if on { "Global hotkeys on." } else { "Global hotkeys off." });
+        }
+    }
+
+    fn hotkey(&self, hotkey: Hotkey) {
+        match hotkey {
+            Hotkey::ShowHide => {
+                if self.is_foreground() {
+                    self.hide_window();
+                } else {
+                    self.show_window();
+                }
+            }
+            Hotkey::VolumeUp => self.nudge_all(5),
+            Hotkey::VolumeDown => self.nudge_all(-5),
+            Hotkey::PlayPause => self.control_source(MediaCommand::PlayPause),
+            Hotkey::AllOff => self.all_off(),
+        }
+    }
+
+    /// Whether the window is the one in front, with the keyboard focus.
+    fn is_foreground(&self) -> bool {
+        if !self.frame.is_shown() || self.frame.is_iconized() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            front.0 == self.frame.get_handle()
+        }
+        #[cfg(not(windows))]
+        true
+    }
+
+    fn show_window(&self) {
+        self.frame.show(true);
+        if self.frame.is_iconized() {
+            self.frame.iconize(false);
+        }
+        self.frame.raise();
+        self.list.set_focus();
+    }
+
+    fn hide_window(&self) {
+        self.frame.show(false);
+    }
+
+    /// Steps the volume of every speaker that's on and whose volume is known. A speaker whose
+    /// volume isn't known is left alone, since a guess could be far louder than now.
+    fn nudge_all(&self, step: i16) {
+        let targets: Vec<(usize, u8)> = {
+            let state = self.state.borrow();
+            state
+                .speakers
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_on())
+                .filter_map(|(i, s)| s.shown_volume(&state.settings.speaker(&s.id)).map(|v| (i, v)))
+                .collect()
+        };
+        if targets.is_empty() {
+            self.say("No speakers with a known volume are on.");
+            return;
+        }
+        let mut last = 0;
+        for (index, volume) in &targets {
+            let new = (i16::from(*volume) + step).clamp(0, 100) as u8;
+            self.set_speaker_volume(*index, new);
+            last = new;
+        }
+        self.show_selected();
+        if targets.len() == 1 {
+            self.say(&format!("Volume {last}"));
+        } else {
+            self.say(&format!("Volume {} on {} speakers", if step > 0 { "up" } else { "down" }, targets.len()));
+        }
+    }
+
+    /// Sends play, pause and so on to the source app, or as a media key for the whole system.
+    fn control_source(&self, media: MediaCommand) {
+        let app = match self.track_source() {
+            TrackSource::App { name, .. } => Some(name),
+            TrackSource::System => None,
+            // An input has no app to control.
+            TrackSource::Unknown => return,
+        };
+        let _ = thread::Builder::new().name("control".into()).spawn(move || {
+            if !audio::control(app.as_deref(), media) {
+                tracing::debug!(?media, "the source didn't take a command");
+            }
+        });
     }
 
     /// A button pressed on an AirPlay speaker.
@@ -282,17 +433,7 @@ impl App {
                 return;
             }
         };
-        let app = match self.track_source() {
-            TrackSource::App { name, .. } => Some(name),
-            TrackSource::System => None,
-            // An input has no app to control.
-            TrackSource::Unknown => return,
-        };
-        let _ = thread::Builder::new().name("control".into()).spawn(move || {
-            if !audio::control(app.as_deref(), media) {
-                tracing::debug!(?media, "the source didn't take a command from a speaker");
-            }
-        });
+        self.control_source(media);
     }
 
     fn bind(&self) {
@@ -346,6 +487,13 @@ impl App {
             ID_ABOUT => help::about(self),
             ID_GUIDE => help::show_guide(self),
             ID_FOLDER => help::open_folder(self),
+            ID_HIDE => self.hide_window(),
+            ID_SHOW => self.show_window(),
+            ID_HOTKEYS => {
+                let on = self.state.borrow().hotkeys.is_none();
+                self.use_hotkeys(on, true);
+                self.save_settings();
+            }
             ID_SOURCE => self.source.set_focus(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
@@ -986,6 +1134,12 @@ impl App {
         APP.with_borrow_mut(|slot| *slot = None);
         let remote = self.state.borrow_mut().remote.take();
         drop(remote);
+        let hotkeys = self.state.borrow_mut().hotkeys.take();
+        drop(hotkeys);
+        if let Some(tray) = self.state.borrow_mut().tray.take() {
+            tray.remove_icon();
+            tray.destroy();
+        }
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {
             let mut state = self.state.borrow_mut();
@@ -1016,4 +1170,27 @@ impl App {
             }
         }
     }
+}
+
+/// A small picture for the notification area: two overlapping rings, for two speakers in tandem.
+fn tray_icon() -> Option<Bitmap> {
+    const SIZE: u32 = 32;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let rings = [(11.5f32, 16.0f32, [0x1e, 0x6f, 0xd9]), (20.5, 16.0, [0x10, 0xa3, 0x7f])];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            for (cx, cy, colour) in rings {
+                let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+                // A ring 3 pixels wide, softened at its edges.
+                let cover = (1.5 - (distance - 8.5).abs()).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let at = ((y * SIZE + x) * 4) as usize;
+                    pixels[at..at + 3].copy_from_slice(&colour);
+                    pixels[at + 3] = pixels[at + 3].max((cover * 255.0) as u8);
+                }
+            }
+        }
+    }
+    Bitmap::from_rgba(&pixels, SIZE, SIZE)
 }

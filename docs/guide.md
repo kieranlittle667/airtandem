@@ -14,6 +14,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Controlling playback from a speaker](#controlling-playback-from-a-speaker)
 - [Volume](#volume)
 - [Lining up speakers with a delay](#lining-up-speakers-with-a-delay)
+- [Running in the background](#running-in-the-background)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Settings and logs](#settings-and-logs)
 - [Known limitations](#known-limitations)
@@ -126,6 +127,37 @@ Network speakers buffer audio before they play, and different makes buffer diffe
 
 AirTandem remembers each speaker's delay.
 
+## Running in the background
+
+AirTandem keeps playing while its window is hidden. It has an icon in the notification area while it's running.
+
+To hide the window, choose File, Hide in the notification area, or press Ctrl+H. To show it again:
+
+- press Ctrl+Alt+Shift+A from any app, or
+- press Windows+B to move to the notification area, find AirTandem and press Enter.
+
+The icon's context menu has Show AirTandem, Turn all speakers off and Exit.
+
+### Global hotkeys
+
+These work from any app, whether or not AirTandem's window is showing:
+
+| Action | Hotkey |
+| --- | --- |
+| Show or hide AirTandem | Ctrl+Alt+Shift+A |
+| Volume up on every speaker that's on | Ctrl+Alt+Shift+Up |
+| Volume down on every speaker that's on | Ctrl+Alt+Shift+Down |
+| Play or pause the source | Ctrl+Alt+Shift+P |
+| Turn all speakers off | Ctrl+Alt+Shift+O |
+
+Ctrl+Alt+Shift+A brings AirTandem to the front if another window is in front of it, and hides it if it's already in front.
+
+The volume hotkeys change each speaker by 5. They leave out AirPlay speakers whose volume you haven't set yet, for the reason given in [Volume](#volume).
+
+Play or pause goes to the app you chose as the source. With All system audio, it goes to the app Windows shows in its media controls. It does nothing for an input.
+
+To turn the hotkeys off, choose File, Use global hotkeys. If another app already uses one of them, AirTandem says so when it starts, and the others still work.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -136,6 +168,7 @@ AirTandem remembers each speaker's delay.
 | Volume up | Ctrl+Up |
 | Volume down | Ctrl+Down |
 | Search for speakers and refresh sources | F5 |
+| Hide in the notification area | Ctrl+H |
 | Open this guide | F1 |
 | Exit | Alt+F4 |
 

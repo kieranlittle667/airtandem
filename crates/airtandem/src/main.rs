@@ -5,6 +5,7 @@
 
 mod app;
 mod help;
+mod hotkeys;
 mod settings;
 mod speakers;
 
