@@ -64,7 +64,7 @@ Network speakers take a moment to connect. Their row says "connecting" until the
 
 If someone else starts playing something else on a network speaker, or stops it from its own app, AirTandem notices within a few seconds, says so and marks the speaker as off.
 
-AirPlay speakers don't always say when this happens. AirTandem turns one off when it closes the connection or stops checking AirTandem's clock for 10 seconds. A speaker that also has UPnP, such as a Denon or Sonos, is also turned off when it switches to another input, which can take up to 10 seconds to notice.
+AirPlay speakers don't always say when this happens. AirTandem turns one off when it closes the connection or stops checking AirTandem's clock for 10 seconds.
 
 Press F5 to search for speakers again, for example after turning a speaker on at the wall. Speakers that are on stay in the list.
 
