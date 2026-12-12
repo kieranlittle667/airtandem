@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::format::{CHANNELS, SAMPLE_RATE};
+use crate::{
+    effects::{Adjustments, Effects},
+    format::{CHANNELS, SAMPLE_RATE},
+};
 
 /// The most audio a tap holds before its oldest is dropped.
 const MAX_QUEUED_MS: u64 = 2_000;
@@ -35,6 +38,8 @@ struct Shared {
 #[derive(Default)]
 pub struct Hub {
     taps: Mutex<Vec<Weak<Shared>>>,
+    /// The equaliser and balance, applied once for every speaker.
+    effects: Mutex<Effects>,
 }
 
 impl Hub {
@@ -42,8 +47,25 @@ impl Hub {
         Arc::new(Self::default())
     }
 
-    /// Hands interleaved stereo samples to every tap.
+    /// Changes the equaliser and balance from the next audio on.
+    pub fn set_adjustments(&self, adjustments: Adjustments) {
+        self.effects.lock().unwrap_or_else(PoisonError::into_inner).set(adjustments);
+    }
+
+    /// Hands interleaved stereo samples to every tap, after the sound adjustments.
     pub fn push(&self, samples: &[f32]) {
+        let adjusted;
+        let samples = {
+            let mut effects = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
+            if effects.is_flat() {
+                samples
+            } else {
+                let mut copy = samples.to_vec();
+                effects.apply(&mut copy);
+                adjusted = copy;
+                &adjusted[..]
+            }
+        };
         let mut taps = self.taps.lock().unwrap_or_else(PoisonError::into_inner);
         taps.retain(|weak| {
             let Some(shared) = weak.upgrade() else {

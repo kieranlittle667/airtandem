@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use airtandem_audio::Adjustments;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "settings.json";
@@ -40,6 +41,22 @@ pub struct Settings {
     /// Whether the system-wide shortcuts are turned off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hotkeys_off: bool,
+    /// The speakers that were on when AirTandem last closed, by id.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reconnect: Vec<String>,
+    /// Whether speakers are left off at the start, rather than turned back on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reconnect_off: bool,
+    /// Each equaliser band's gain in decibels, lowest band first.
+    pub equaliser: [i8; 10],
+    /// From -100, left only, to 100, right only.
+    pub balance: i8,
+}
+
+impl Settings {
+    pub fn adjustments(&self) -> Adjustments {
+        Adjustments { gains: self.equaliser, balance: self.balance }
+    }
 }
 
 impl Settings {

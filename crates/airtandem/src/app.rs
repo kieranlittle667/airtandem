@@ -12,7 +12,8 @@ use std::{
 
 use airtandem_airplay::remote::{Remote, RemoteCommand};
 use airtandem_audio::{
-    Hub,
+    Adjustments, Hub,
+    effects::{BANDS, MAX_GAIN_DB},
     windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Source},
 };
 use wx_utils::{menu_label, post_to_ui, window_geometry};
@@ -36,6 +37,8 @@ const ID_SOURCE: i32 = 10_008;
 const ID_HIDE: i32 = 10_009;
 const ID_HOTKEYS: i32 = 10_010;
 const ID_SHOW: i32 = 10_011;
+const ID_RECONNECT: i32 = 10_012;
+const ID_SOUND: i32 = 10_013;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -98,6 +101,8 @@ pub struct State {
     /// keeps running.
     tray: Option<TaskBarIcon>,
     hotkeys: Option<Hotkeys>,
+    /// Speakers that were on when AirTandem last closed, still to be turned on once found.
+    reconnect: HashSet<String>,
 }
 
 pub struct App {
@@ -128,10 +133,12 @@ fn menu_bar() -> MenuBar {
     let file = Menu::builder().build();
     file.append(ID_HIDE, &menu_label("Hide in the notification area", "Ctrl+H"), "", ItemKind::Normal);
     file.append(ID_HOTKEYS, "Use global hotkeys", "", ItemKind::Check);
+    file.append(ID_RECONNECT, "Turn speakers back on at start", "", ItemKind::Check);
     file.append(ID_FOLDER, "Open settings folder", "", ItemKind::Normal);
     file.append(ID_EXIT, &menu_label("Exit", "Alt+F4"), "", ItemKind::Normal);
     let source = Menu::builder().build();
     source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
+    source.append(ID_SOUND, &menu_label("Sound adjustments...", "Ctrl+E"), "", ItemKind::Normal);
     let speakers = Menu::builder().build();
     speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
     speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
@@ -199,6 +206,11 @@ impl App {
         let saved = settings.window;
         let maximized = settings.maximized;
         let hotkeys_on = !settings.hotkeys_off;
+        let reconnect: HashSet<String> =
+            if settings.reconnect_off { HashSet::new() } else { settings.reconnect.iter().cloned().collect() };
+        let reconnect_on = !settings.reconnect_off;
+        let hub = Hub::new();
+        hub.set_adjustments(settings.adjustments());
         let app = Rc::new(Self {
             frame,
             source,
@@ -210,7 +222,7 @@ impl App {
             state: RefCell::new(State {
                 settings,
                 dir,
-                hub: Hub::new(),
+                hub,
                 capture: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
@@ -224,6 +236,7 @@ impl App {
                 timer: None,
                 tray: None,
                 hotkeys: None,
+                reconnect,
             }),
         });
         APP.with_borrow_mut(|slot| *slot = Some(Rc::clone(&app)));
@@ -237,6 +250,9 @@ impl App {
         app.start_remote();
         app.start_tray();
         app.use_hotkeys(hotkeys_on, false);
+        if let Some(bar) = app.frame.get_menu_bar() {
+            bar.check_item(ID_RECONNECT, reconnect_on);
+        }
         app.list.set_focus();
         app
     }
@@ -494,7 +510,24 @@ impl App {
                 self.use_hotkeys(on, true);
                 self.save_settings();
             }
+            ID_RECONNECT => {
+                let on = {
+                    let mut state = self.state.borrow_mut();
+                    state.settings.reconnect_off = !state.settings.reconnect_off;
+                    !state.settings.reconnect_off
+                };
+                if let Some(bar) = self.frame.get_menu_bar() {
+                    bar.check_item(ID_RECONNECT, on);
+                }
+                self.save_settings();
+                self.say(if on {
+                    "Speakers that are on when AirTandem closes will be turned back on at the start."
+                } else {
+                    "Speakers will stay off at the start."
+                });
+            }
             ID_SOURCE => self.source.set_focus(),
+            ID_SOUND => self.sound_dialog(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
             ID_VOLUME_UP => self.nudge_volume(5),
@@ -520,6 +553,94 @@ impl App {
             .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
             .build()
             .show_modal();
+    }
+
+    /// The equaliser and balance. Changes are heard at once and kept when the dialog closes.
+    fn sound_dialog(&self) {
+        let before = self.state.borrow().settings.adjustments();
+        let dialog = Dialog::builder(&self.frame, "Sound adjustments").build();
+        let gap = dialog.from_dip_int(6);
+        let width = dialog.from_dip(Size::new(220, -1));
+        let grid = FlexGridSizer::builder(0, 2).with_gap(Size::new(gap * 2, gap)).build();
+        let slider = |label: &str, min: i32, max: i32, value: i32| {
+            let text = StaticText::builder(&dialog).with_label(label).build();
+            let control = Slider::builder(&dialog)
+                .with_min_value(min)
+                .with_max_value(max)
+                .with_value(value)
+                .with_size(width)
+                .with_natural_keys(true)
+                .build();
+            control.set_name(label);
+            grid.add(&text, 0, SizerFlag::AlignCenterVertical, 0);
+            grid.add(&control, 0, SizerFlag::Expand, 0);
+            control
+        };
+        let max = i32::from(MAX_GAIN_DB);
+        let bands: Vec<Slider> = BANDS
+            .iter()
+            .zip(before.gains)
+            .map(|(hz, gain)| {
+                let label = if *hz >= 1000 { format!("{} kHz", hz / 1000) } else { format!("{hz} Hz") };
+                slider(&label, -max, max, i32::from(gain))
+            })
+            .collect();
+        let balance = slider("Balance", -100, 100, i32::from(before.balance));
+        let read = {
+            let bands = bands.clone();
+            move || {
+                let mut gains = [0i8; 10];
+                for (gain, band) in gains.iter_mut().zip(&bands) {
+                    *gain = i8::try_from(band.value().clamp(-max, max)).unwrap_or(0);
+                }
+                Adjustments { gains, balance: i8::try_from(balance.value().clamp(-100, 100)).unwrap_or(0) }
+            }
+        };
+        for control in bands.iter().chain([&balance]) {
+            let read = read.clone();
+            control.on_slider(move |_| {
+                let adjustments = read();
+                with_app(|app| app.set_adjustments(adjustments));
+            });
+        }
+        let reset = Button::builder(&dialog).with_label("&Reset").build();
+        {
+            let bands = bands.clone();
+            reset.on_click(move |_| {
+                for band in &bands {
+                    band.set_value(0);
+                }
+                balance.set_value(0);
+                with_app(|app| {
+                    app.set_adjustments(Adjustments::default());
+                    app.say("Sound adjustments reset.");
+                });
+            });
+        }
+        let close = Button::builder(&dialog).with_id(ID_CANCEL).with_label("Close").build();
+        dialog.set_escape_id(ID_CANCEL);
+        let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+        buttons.add(&reset, 0, SizerFlag::Right, gap);
+        buttons.add(&close, 0, SizerFlag::empty(), 0);
+        let all = BoxSizer::builder(Orientation::Vertical).build();
+        all.add_sizer(&grid, 0, SizerFlag::All, gap * 2);
+        all.add_sizer(&buttons, 0, SizerFlag::AlignRight | SizerFlag::All, gap * 2);
+        dialog.set_sizer_and_fit(all, true);
+        dialog.centre();
+        if let Some(first) = bands.first() {
+            first.set_focus();
+        }
+        dialog.show_modal();
+        dialog.destroy();
+        self.save_settings();
+    }
+
+    /// Applies the equaliser and balance to every speaker, and remembers them.
+    fn set_adjustments(&self, adjustments: Adjustments) {
+        let mut state = self.state.borrow_mut();
+        state.hub.set_adjustments(adjustments);
+        state.settings.equaliser = adjustments.gains;
+        state.settings.balance = adjustments.balance;
     }
 
     // Sources.
@@ -683,11 +804,38 @@ impl App {
             state.speakers.len()
         };
         self.refresh_rows();
+        self.reconnect_found();
         if finished {
             let noun = if count == 1 { "speaker" } else { "speakers" };
             self.say(&format!("Found {count} {noun}."));
         } else {
             self.frame.set_status_text("Searching for network speakers", 0);
+        }
+    }
+
+    /// Turns back on the speakers that were on when AirTandem last closed, as each is found.
+    fn reconnect_found(&self) {
+        let due: Vec<String> = {
+            let mut state = self.state.borrow_mut();
+            if state.reconnect.is_empty() {
+                return;
+            }
+            let found: Vec<String> = state
+                .speakers
+                .iter()
+                .filter(|s| state.reconnect.contains(&s.id) && matches!(s.state, Power::Off))
+                .map(|s| s.id.clone())
+                .collect();
+            for id in &found {
+                state.reconnect.remove(id);
+            }
+            found
+        };
+        for id in due {
+            if let Some(index) = self.index_of(&id) {
+                tracing::info!(%id, "turning a speaker back on");
+                self.turn_on(index);
+            }
         }
     }
 
@@ -1145,6 +1293,13 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.settings.window = geometry.rect.map(|r| [r.x, r.y, r.width, r.height]);
             state.settings.maximized = geometry.maximized;
+            // Speakers still waiting to be found are remembered too, so a slow search doesn't
+            // forget them.
+            let mut on: Vec<String> = state.speakers.iter().filter(|s| s.is_on()).map(|s| s.id.clone()).collect();
+            on.extend(state.reconnect.iter().cloned());
+            on.sort();
+            on.dedup();
+            state.settings.reconnect = on;
             state.capture = None;
             std::mem::take(&mut state.speakers)
                 .into_iter()
