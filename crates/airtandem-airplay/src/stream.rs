@@ -30,6 +30,8 @@ pub const SAMPLE_RATE: u32 = 44_100;
 pub const LATENCY: u32 = 22_050 + SAMPLE_RATE;
 /// Packets kept for resending.
 const BACKLOG: usize = 1000;
+/// Timing questions answered, for the debug log.
+static TIMING_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// Seconds between 1900, where NTP counts from, and 1970.
 const NTP_EPOCH_OFFSET: u64 = 0x83AA_7E80;
 
@@ -195,9 +197,8 @@ fn random<const N: usize>() -> [u8; N] {
 impl Streamer {
     /// Starts answering timing questions straight away, as receivers ask during SETUP.
     pub fn prepare(ssrc: u32) -> (Arc<PreparedClock>, Start) {
-        let start = ntp_to_frames(ntp_now());
         let sequence = u16::from_le_bytes(random());
-        let prepared = Arc::new(PreparedClock { start, sequence, ssrc });
+        let prepared = Arc::new(PreparedClock { sequence, ssrc });
         let begin = Start { sequence, rtp_time: LATENCY };
         (prepared, begin)
     }
@@ -216,6 +217,7 @@ impl Streamer {
                     continue;
                 }
                 *hearing.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                TIMING_REQUESTS.fetch_add(1, Ordering::Relaxed);
                 let now = ntp_now().to_be_bytes();
                 let mut reply = [0u8; 32];
                 reply[0] = packet[0];
@@ -242,10 +244,11 @@ impl Streamer {
     ) -> std::io::Result<Self> {
         let audio = UdpSocket::bind((control.local_addr()?.ip(), 0))?;
         audio.connect(ports.audio)?;
+        let start = ntp_to_frames(ntp_now());
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            head: Mutex::new(clock.start),
-            start: clock.start,
+            head: Mutex::new(start),
+            start,
             sequence: AtomicU16::new(clock.sequence),
             ssrc: clock.ssrc,
             backlog: Mutex::new(HashMap::new()),
@@ -296,9 +299,9 @@ impl Drop for Streamer {
     }
 }
 
-/// Where the stream's clock starts, chosen before the receiver is set up.
+/// Where the stream's numbering starts, chosen before the receiver is set up. Its clock starts
+/// with the audio, so time spent setting up doesn't eat into the receiver's buffer.
 pub struct PreparedClock {
-    start: u64,
     sequence: u16,
     ssrc: u32,
 }
@@ -311,10 +314,15 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
     let mut first = true;
     // For the debug log: the loudest sample and how many packets the source couldn't fill.
     let (mut peak, mut short, mut packets, mut reported) = (0.0f32, 0u32, 0u32, Instant::now());
+    // Also how often audio was dropped to catch up, and the longest wait between packets.
+    let (mut trims, mut longest, mut last_sent) = (0u32, Duration::ZERO, Instant::now());
     while !shared.stop.load(Ordering::Acquire) {
         if reported.elapsed() >= Duration::from_secs(5) {
-            tracing::debug!(peak, short, packets, "audio sent in the last 5 seconds");
+            let timing = TIMING_REQUESTS.swap(0, Ordering::Relaxed);
+            let longest_ms = longest.as_millis() as u64;
+            tracing::debug!(peak, short, packets, trims, longest_ms, timing, "audio sent in the last 5 seconds");
             (peak, short, packets, reported) = (0.0, 0, 0, Instant::now());
+            (trims, longest) = (0, Duration::ZERO);
         }
         let due = began.elapsed().as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000;
         if frames_sent + u64::from(FRAMES_PER_PACKET) > due {
@@ -324,6 +332,7 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         // The source and this clock drift apart a little; don't let audio pile up.
         if tap.queued_ms() > 400 {
             tap.trim_to(150);
+            trims += 1;
         }
         let got = tap.take(&mut samples);
         samples[got..].fill(0.0);
@@ -350,6 +359,8 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         let mut packet = header.to_vec();
         packet.extend(payload);
         let _ = socket.send(&packet);
+        longest = longest.max(last_sent.elapsed());
+        last_sent = Instant::now();
         {
             let mut backlog = shared.backlog.lock().unwrap_or_else(PoisonError::into_inner);
             backlog.insert(sequence, packet);

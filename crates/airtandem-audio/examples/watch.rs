@@ -8,10 +8,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).expect("seconds to watch");
     let names: Vec<String> = args.collect();
-    let renderers: Vec<_> = airtandem_upnp::discover(Duration::from_secs(4))
-        .into_iter()
-        .filter(|r| names.contains(&r.name))
-        .collect();
+    let renderers: Vec<_> =
+        airtandem_upnp::discover(Duration::from_secs(4)).into_iter().filter(|r| names.contains(&r.name)).collect();
     println!("watching {}", renderers.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "));
     let started = Instant::now();
     let mut last = vec![String::new(); renderers.len()];
