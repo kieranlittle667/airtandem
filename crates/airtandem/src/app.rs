@@ -878,6 +878,18 @@ impl App {
                         });
                     }
                     Power::On(Link::AirPlay(session)) if !session.is_playing() => gone.push(speaker.id.clone()),
+                    // AirPlay doesn't say when a speaker switches to another input, but its UPnP
+                    // side does, if it has one.
+                    Power::On(Link::AirPlay(_)) => {
+                        if let Kind::AirPlay { fallback: Some(renderer), .. } = &speaker.kind {
+                            let (renderer, id) = (renderer.clone(), speaker.id.clone());
+                            let _ = thread::Builder::new().name("check".into()).spawn(move || {
+                                if let Some(on_airplay) = speakers::on_airplay(&renderer) {
+                                    post_to_ui(move || with_app(|app| app.airplay_input(&id, on_airplay)));
+                                }
+                            });
+                        }
+                    }
                     Power::On(Link::Cast(link)) if !link.session.is_playing() => gone.push(speaker.id.clone()),
                     _ => {}
                 }
@@ -885,6 +897,25 @@ impl App {
         }
         for id in gone {
             self.lost(&id, None);
+        }
+    }
+
+    /// What an AirPlay speaker's UPnP side said about its input. Two checks in a row on another
+    /// input, about 10 seconds, means it has moved on.
+    fn airplay_input(&self, id: &str, on_airplay: bool) {
+        let Some(index) = self.index_of(id) else { return };
+        let moved_on = {
+            let mut state = self.state.borrow_mut();
+            let speaker = &mut state.speakers[index];
+            if !matches!(speaker.state, Power::On(Link::AirPlay(_))) {
+                return;
+            }
+            speaker.elsewhere = if on_airplay { 0 } else { speaker.elsewhere.saturating_add(1) };
+            speaker.elsewhere >= 2
+        };
+        if moved_on {
+            tracing::info!("an AirPlay speaker switched to another input");
+            self.lost(id, None);
         }
     }
 
@@ -900,6 +931,7 @@ impl App {
             return;
         }
         let name = self.state.borrow().speakers[index].name.clone();
+        self.state.borrow_mut().speakers[index].elsewhere = 0;
         let old = std::mem::replace(&mut self.state.borrow_mut().speakers[index].state, Power::Off);
         // A UPnP speaker has moved on, so it isn't told to stop. Others are tidied up.
         match old {

@@ -246,10 +246,19 @@ impl Control {
         Ok(())
     }
 
-    fn feedback(&mut self) {
+    /// Checks the speaker is still listening: AirPlay 2 expects feedback, and AirPlay 1 is asked
+    /// its options. A speaker that has closed the connection, as many do when another sender takes
+    /// over, gives an error. What it answers doesn't matter.
+    fn keep_alive(&mut self) -> bool {
         let password = self.password.clone();
-        if let Err(e) = self.rtsp.request("POST", Some("/feedback"), &[], None, password.as_deref()) {
-            debug!("feedback wasn't accepted: {e}");
+        let (method, uri) =
+            if self.version == Version::Two { ("POST", Some("/feedback")) } else { ("OPTIONS", Some("*")) };
+        match self.rtsp.request(method, uri, &[], None, password.as_deref()) {
+            Ok(_) => true,
+            Err(e) => {
+                debug!("the speaker didn't answer {method}: {e}");
+                false
+            }
         }
     }
 
@@ -672,8 +681,9 @@ impl Drop for Session {
 }
 
 fn session_loop(mut control: Control, commands: &Mutex<Vec<Command>>, stop: &AtomicBool, alive: &AtomicBool) {
-    let interval = if control.version == Version::Two { Duration::from_secs(2) } else { Duration::from_secs(25) };
+    let interval = if control.version == Version::Two { Duration::from_secs(2) } else { Duration::from_secs(5) };
     let mut last_feedback = Instant::now();
+    let mut unanswered = 0;
     while !stop.load(Ordering::Acquire) {
         let pending: Vec<Command> = std::mem::take(&mut *commands.lock().unwrap_or_else(PoisonError::into_inner));
         // Only the latest volume matters.
@@ -695,12 +705,16 @@ fn session_loop(mut control: Control, commands: &Mutex<Vec<Command>>, stop: &Ato
         }
         if last_feedback.elapsed() >= interval {
             last_feedback = Instant::now();
-            control.feedback();
+            unanswered = if control.keep_alive() { 0 } else { unanswered + 1 };
+            if unanswered >= 2 {
+                warn!("the speaker closed the connection, so another sender has probably taken over");
+                break;
+            }
         }
         // Receivers ask the time every few seconds while they play. One that's stopped asking
-        // for half a minute has gone, or been taken over.
-        if control.streamer.last_heard().elapsed() > Duration::from_secs(30) {
-            warn!("the speaker stopped answering");
+        // for 10 seconds has gone, or been taken over.
+        if control.streamer.last_heard().elapsed() > Duration::from_secs(10) {
+            warn!("the speaker stopped asking the time, so it's gone or been taken over");
             break;
         }
         thread::sleep(Duration::from_millis(100));

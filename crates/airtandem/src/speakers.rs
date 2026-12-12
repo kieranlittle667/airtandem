@@ -68,6 +68,9 @@ pub struct Speaker {
     pub pending_volume: Option<u8>,
     /// Whether a volume is on its way to the speaker now.
     pub sending_volume: bool,
+    /// For an AirPlay speaker that also has UPnP: how many checks in a row have found it on
+    /// another input, such as AirPlay from someone else's sender being replaced by optical.
+    pub elsewhere: u8,
 }
 
 impl Speaker {
@@ -78,7 +81,16 @@ impl Speaker {
             Kind::Cast(device) => (format!("cast:{}", device.id), device.name.clone()),
             Kind::Local(device) => (format!("local:{}", device.id), device.name.clone()),
         };
-        Self { id, name, kind, state: State::Off, volume: None, pending_volume: None, sending_volume: false }
+        Self {
+            id,
+            name,
+            kind,
+            state: State::Off,
+            volume: None,
+            pending_volume: None,
+            sending_volume: false,
+            elsewhere: 0,
+        }
     }
 
     pub fn is_on(&self) -> bool {
@@ -245,6 +257,16 @@ pub fn still_ours(renderer: &Renderer, url: &str) -> Option<bool> {
         return Some(false);
     }
     Some(renderer.state().ok()? != TransportState::Stopped)
+}
+
+/// Whether an AirPlay speaker's UPnP side says it's on its AirPlay input. `None` if it couldn't
+/// be asked or didn't say.
+pub fn on_airplay(renderer: &Renderer) -> Option<bool> {
+    let uri = renderer.position().ok()?.uri;
+    if uri.is_empty() {
+        return None;
+    }
+    Some(uri.starts_with("airplay:"))
 }
 
 /// Waits up to eight seconds for a speaker to load our stream.
