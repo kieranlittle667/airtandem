@@ -11,6 +11,7 @@ mod didl;
 mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+mod receiver;
 mod relay;
 mod renderer;
 mod ssdp;
@@ -18,6 +19,9 @@ mod xml;
 
 pub use didl::{Metadata, mime_for};
 pub use error::{Error, Result};
+pub use receiver::{
+    AudioStream, Command as ReceiverCommand, Handler as ReceiverHandler, Receiver, Status as ReceiverStatus,
+};
 pub use relay::{Body, Open, Relay};
 pub use renderer::{Position, Renderer, TransportState, format_time, parse_time};
 pub use ssdp::discover;

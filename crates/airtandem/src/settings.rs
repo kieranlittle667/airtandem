@@ -51,6 +51,14 @@ pub struct Settings {
     pub equaliser: [i8; 10],
     /// From -100, left only, to 100, right only.
     pub balance: i8,
+    /// Whether other computers can play through this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub receiver_on: bool,
+    /// What other computers know this one by, made the first time the receiver is turned on.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub receiver_id: String,
+    /// The volume another computer last set, from 0 to 100.
+    pub receiver_volume: Option<u8>,
 }
 
 impl Settings {

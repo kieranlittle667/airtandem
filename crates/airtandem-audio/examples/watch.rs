@@ -1,6 +1,6 @@
 //! Watches network speakers for a while and prints each change in what they're playing. Only
 //! reads; changes nothing.
-//! `cargo run -p airtandem-audio --example watch -- 60 "Denon CEOL" "Kieran’s Office"`
+//! `cargo run -p airtandem-audio --example watch -- 60 "Kitchen" "Living Room"`
 
 use std::time::{Duration, Instant};
 

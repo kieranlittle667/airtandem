@@ -22,6 +22,7 @@ use wxdragon::prelude::*;
 use crate::{
     help,
     hotkeys::{self, Hotkey, Hotkeys},
+    receiving::{Event as ReceivingEvent, Receiving},
     settings::Settings,
     speakers::{self, ConnectError, Kind, Link, Speaker, State as Power},
 };
@@ -39,6 +40,7 @@ const ID_HOTKEYS: i32 = 10_010;
 const ID_SHOW: i32 = 10_011;
 const ID_RECONNECT: i32 = 10_012;
 const ID_SOUND: i32 = 10_013;
+const ID_RECEIVE: i32 = 10_014;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -103,6 +105,8 @@ pub struct State {
     hotkeys: Option<Hotkeys>,
     /// Speakers that were on when AirTandem last closed, still to be turned on once found.
     reconnect: HashSet<String>,
+    /// Plays what other computers send, while turned on.
+    receiving: Option<Receiving>,
 }
 
 pub struct App {
@@ -134,6 +138,7 @@ fn menu_bar() -> MenuBar {
     file.append(ID_HIDE, &menu_label("Hide in the notification area", "Ctrl+H"), "", ItemKind::Normal);
     file.append(ID_HOTKEYS, "Use global hotkeys", "", ItemKind::Check);
     file.append(ID_RECONNECT, "Turn speakers back on at start", "", ItemKind::Check);
+    file.append(ID_RECEIVE, "Receive audio from other computers", "", ItemKind::Check);
     file.append(ID_FOLDER, "Open settings folder", "", ItemKind::Normal);
     file.append(ID_EXIT, &menu_label("Exit", "Alt+F4"), "", ItemKind::Normal);
     let source = Menu::builder().build();
@@ -237,6 +242,7 @@ impl App {
                 tray: None,
                 hotkeys: None,
                 reconnect,
+                receiving: None,
             }),
         });
         APP.with_borrow_mut(|slot| *slot = Some(Rc::clone(&app)));
@@ -252,6 +258,10 @@ impl App {
         app.use_hotkeys(hotkeys_on, false);
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
+        }
+        let receiver_on = app.state.borrow().settings.receiver_on;
+        if receiver_on {
+            app.use_receiver(true, false);
         }
         app.list.set_focus();
         app
@@ -526,6 +536,10 @@ impl App {
                     "Speakers will stay off at the start."
                 });
             }
+            ID_RECEIVE => {
+                let on = self.state.borrow().receiving.is_none();
+                self.use_receiver(on, true);
+            }
             ID_SOURCE => self.source.set_focus(),
             ID_SOUND => self.sound_dialog(),
             ID_TOGGLE => self.toggle_selected(),
@@ -553,6 +567,58 @@ impl App {
             .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
             .build()
             .show_modal();
+    }
+
+    /// Lets other computers find this one and play through it, or stops them.
+    fn use_receiver(&self, on: bool, report: bool) {
+        let old = self.state.borrow_mut().receiving.take();
+        drop(old);
+        let mut started = false;
+        if on {
+            let (udn, volume) = {
+                let mut state = self.state.borrow_mut();
+                if state.settings.receiver_id.is_empty() {
+                    state.settings.receiver_id = new_udn();
+                }
+                (state.settings.receiver_id.clone(), state.settings.receiver_volume.unwrap_or(100))
+            };
+            let name = receiver_name();
+            let told = |event| post_to_ui(move || with_app(|app| app.receiving_event(event)));
+            match Receiving::start(&name, &udn, volume, told) {
+                Ok(receiving) => {
+                    self.state.borrow_mut().receiving = Some(receiving);
+                    started = true;
+                    if report {
+                        self.say(&format!("Receiving on. Other computers can play to {name}."));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't start the receiver");
+                    self.alert(&format!("Couldn't let other computers play here: {error}"));
+                }
+            }
+        } else if report {
+            self.say("Receiving off.");
+        }
+        self.state.borrow_mut().settings.receiver_on = started;
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_RECEIVE, started);
+        }
+        self.save_settings();
+    }
+
+    fn receiving_event(&self, event: ReceivingEvent) {
+        match event {
+            ReceivingEvent::Started => self.say("Another computer is playing here."),
+            ReceivingEvent::Stopped(None) => self.say("Another computer stopped playing here."),
+            ReceivingEvent::Stopped(Some(error)) => {
+                self.say(&format!("Couldn't play what another computer sent: {error}"))
+            }
+            ReceivingEvent::Volume(volume) => {
+                self.state.borrow_mut().settings.receiver_volume = Some(volume);
+                self.save_settings();
+            }
+        }
     }
 
     /// The equaliser and balance. Changes are heard at once and kept when the dialog closes.
@@ -796,6 +862,9 @@ impl App {
                     kept.push(speaker);
                 }
             }
+            // This computer's own receiver isn't somewhere to send to.
+            let own = state.settings.receiver_id.clone();
+            kept.retain(|s| own.is_empty() || s.id != own);
             kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             state.speakers = kept;
             if finished {
@@ -1284,6 +1353,8 @@ impl App {
         drop(remote);
         let hotkeys = self.state.borrow_mut().hotkeys.take();
         drop(hotkeys);
+        let receiving = self.state.borrow_mut().receiving.take();
+        drop(receiving);
         if let Some(tray) = self.state.borrow_mut().tray.take() {
             tray.remove_icon();
             tray.destroy();
@@ -1325,6 +1396,28 @@ impl App {
             }
         }
     }
+}
+
+/// What other computers see this one as.
+fn receiver_name() -> String {
+    match std::env::var("COMPUTERNAME") {
+        Ok(name) if !name.is_empty() => format!("AirTandem on {name}"),
+        _ => "AirTandem".into(),
+    }
+}
+
+/// A new UPnP identity: `uuid:` and a random version 4 UUID.
+fn new_udn() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Not secret, only unique, so the time will do.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        bytes = now.as_nanos().to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("uuid:{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
 /// A small picture for the notification area: two overlapping rings, for two speakers in tandem.

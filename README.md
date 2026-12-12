@@ -10,6 +10,9 @@ It's written in Rust using [wxDragon](https://github.com/AllenDang/wxDragon).
 - Play to AirPlay speakers, Apple TVs and Macs, Google Cast devices, UPnP and DLNA speakers including Sonos, and sound devices on this computer including Bluetooth headphones.
 - Send track names, artists and cover art from common players such as Spotify, foobar2000, VLC, Winamp, iTunes, Apple Music and web browsers. Apps that don't say what's playing are sent by name.
 - Volume and delay for each speaker, so slower speakers can be lined up with faster ones.
+- A ten-band equaliser and balance.
+- Speakers that were on when you closed AirTandem come back on when it starts.
+- Another computer running AirTandem can play through this one.
 - Password-protected AirPlay speakers.
 - Play, pause and skip from an AirPlay speaker's own buttons or app.
 - Runs in the notification area, with global hotkeys for volume, play and pause, and showing the window.

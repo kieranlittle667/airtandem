@@ -14,6 +14,9 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Controlling playback from a speaker](#controlling-playback-from-a-speaker)
 - [Volume](#volume)
 - [Lining up speakers with a delay](#lining-up-speakers-with-a-delay)
+- [Equaliser and balance](#equaliser-and-balance)
+- [Turning speakers back on at the start](#turning-speakers-back-on-at-the-start)
+- [Playing from another computer](#playing-from-another-computer)
 - [Running in the background](#running-in-the-background)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Settings and logs](#settings-and-logs)
@@ -127,6 +130,35 @@ Network speakers buffer audio before they play, and different makes buffer diffe
 
 AirTandem remembers each speaker's delay.
 
+## Equaliser and balance
+
+Choose Source, Sound adjustments, or press Ctrl+E. The dialog has a slider for each of ten frequency bands, from 31 Hz to 16 kHz, and one for balance. Changes are heard straight away on every speaker, and AirTandem remembers them.
+
+- Each band goes from -12 to 12 decibels. 0 leaves it unchanged. Up raises a band and Down lowers it.
+- Balance goes from -100, left only, to 100, right only. 0 is the middle.
+- Reset sets everything back to 0.
+- Press Escape or choose Close when you're done.
+
+Raising several bands a long way can make loud music distort. If it does, lower the bands you raised, or lower the bands you didn't want instead.
+
+## Turning speakers back on at the start
+
+Speakers that are on when you close AirTandem are turned on again the next time it starts, as soon as the search finds them. Their volume is set as before, and an AirPlay speaker whose volume you never set keeps its own.
+
+To start with every speaker off, choose File, Turn speakers back on at start, so it's no longer checked.
+
+## Playing from another computer
+
+AirTandem can also receive audio, so another computer can play through this one's speakers or headphones.
+
+1. On the computer that will play the audio, choose File, Receive audio from other computers. Windows may ask whether AirTandem can use the network. Allow it on private networks, or the other computer can't find it.
+2. On the computer that's sending, press F5 in AirTandem. This computer appears in the Speakers list as "AirTandem on" and its computer name, as a UPnP speaker.
+3. Turn it on like any other speaker.
+
+The audio plays on the receiving computer's default sound device. The sender's Volume slider sets the level, and the receiving computer's own volume still applies. Most other apps that send to UPnP speakers can use it too, as long as they send WAV or uncompressed audio.
+
+AirTandem remembers whether receiving is on.
+
 ## Running in the background
 
 AirTandem keeps playing while its window is hidden. It has an icon in the notification area while it's running.
@@ -163,6 +195,7 @@ To turn the hotkeys off, choose File, Use global hotkeys. If another app already
 | Action | Shortcut |
 | --- | --- |
 | Move to the Source list | Ctrl+L |
+| Sound adjustments | Ctrl+E |
 | Turn the selected speaker on or off | Space or Enter in the Speakers list, or Ctrl+T |
 | Turn all speakers off | Ctrl+Shift+T |
 | Volume up | Ctrl+Up |
@@ -185,4 +218,5 @@ Warnings are logged to `airtandem.log` in that folder. To log more, set the `AIR
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
 - Apple TVs and Macs that only allow devices on the same Apple account, or that ask for an on-screen code, can't be used yet.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
+- Receiving only plays WAV and uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.

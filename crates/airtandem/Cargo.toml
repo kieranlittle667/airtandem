@@ -12,6 +12,7 @@ airtandem-airplay.workspace = true
 airtandem-audio.workspace = true
 airtandem-cast.workspace = true
 airtandem-upnp.workspace = true
+getrandom = "0.4"
 homeport = "0.1.0"
 live-region = "0.3.3"
 logkeeper = "0.1.0"
