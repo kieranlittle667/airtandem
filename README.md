@@ -1,33 +1,34 @@
 # AirTandem
 
-AirTandem sends audio from Windows to speakers around the house. You can send one app, everything playing on the computer, or a microphone or line input to several speakers at once. It's keyboard driven and works with screen readers.
+AirTandem is a free, open source Windows app for sending audio to one or more speakers. You can play Spotify in the kitchen and the living room while keeping your screen reader and notifications on your PC. Just choose Spotify as the source.
 
-It's written in Rust using [wxDragon](https://github.com/AllenDang/wxDragon).
+## Download and get started
 
-## Features
+[Download AirTandem for Windows (x64)](https://github.com/kieranlittle667/airtandem/releases/latest). Under **Assets**, choose the ZIP file ending in `windows-x64.zip`. Extract it and run `AirTandem.exe`. There's no installer or extra audio driver.
 
-- Capture a single app and anything it starts, all system audio, or an input device. No driver is needed.
-- Play to AirPlay speakers, Apple TVs and Macs, Google Cast devices, UPnP and DLNA speakers including Sonos, and sound devices on this computer including Bluetooth headphones.
-- Send track names, artists and cover art from common players such as Spotify, foobar2000, VLC, Winamp, iTunes, Apple Music and web browsers. Apps that don't say what's playing are sent by name.
-- Volume and delay for each speaker, so slower speakers can be lined up with faster ones.
-- A ten-band equaliser and balance.
-- Speakers that were on when you closed AirTandem come back on when it starts.
-- Another computer running AirTandem can play through this one.
-- Password-protected AirPlay speakers.
-- Play, pause and skip from an AirPlay speaker's own buttons or app.
-- Runs in the notification area, with global hotkeys for volume, play and pause, and showing the window.
+Use Windows 11. Capturing an app or the system mix requires Windows build 20348 or later, which rules out standard Windows 10 desktop releases.
 
-AirTandem needs Windows 11, or Windows 10 build 20348 or later.
+1. Start playing something in the app you want to send.
+2. Open AirTandem, press **Ctrl+L** and choose the app with the arrow keys. Press **F5** if it's missing.
+3. Tab to **Speakers**, choose a speaker and press **Space**. Repeat for each room.
+4. Press **Ctrl+Shift+T** to turn all speakers off.
 
-## Download and use
+AirTandem remembers which speakers were on when you quit. If your saved source is unavailable, it selects **All system audio**, which can include screen reader speech. The [user guide](docs/guide.md) explains how to turn off automatic reconnection. Press **F1** in the app for offline help.
 
-Download the latest version from the [releases page](https://github.com/kieranlittle667/airtandem/releases/latest). Unzip it anywhere and run `AirTandem.exe`. There's nothing to install.
+## What can I play and where?
 
-- [User guide](docs/guide.md) (also available by pressing F1 in AirTandem)
-- [Build from source](docs/building.md)
+- Send one app, all system audio, a microphone or a line input.
+- Mix AirPlay, Google Cast and UPnP/DLNA speakers, including compatible Sonos devices. You can also use Windows audio devices such as Bluetooth headphones, or another PC running AirTandem.
+- Set volume and delay for each speaker. Network speakers buffer audio, so expect a delay when watching video.
+- Adjust the ten-band equaliser and balance for all speakers together.
+- Use global keyboard shortcuts to change the volume or pause playback while working in another app. Compatible AirPlay speakers can also show track details and control playback.
 
-## Licence
+## Help and development
 
-AirTandem is released under the [MIT licence](LICENSE).
+- [User guide and keyboard shortcuts](docs/guide.md)
+- [Building and testing AirTandem](docs/building.md)
+- [Report a problem](https://github.com/kieranlittle667/airtandem/issues) with your Windows and AirTandem versions, source app, speaker model and steps to reproduce it. For accessibility issues, include your screen reader and what it announced.
 
-It isn't affiliated with Apple, Sonos or Google. AirPlay, Sonos and Google Cast are trademarks of their owners and are named only to say what AirTandem works with.
+AirTandem is written in Rust with [wxDragon](https://github.com/AllenDang/wxDragon) and released under the [MIT licence](LICENSE).
+
+AirTandem is independent of Apple, Google and Sonos. AirPlay, Google Cast and Sonos are trademarks of their respective owners.
