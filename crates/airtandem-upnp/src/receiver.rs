@@ -38,6 +38,8 @@ const ANNOUNCE_EVERY: Duration = Duration::from_secs(300);
 const SINK: &str = "http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,http-get:*:audio/wave:*,http-get:*:audio/L16:*";
 /// The longest request this player reads.
 const REQUEST_LIMIT: usize = 64 * 1024;
+/// How long the audio may stop arriving before playing it ends.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a sender asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,6 +581,9 @@ impl AudioStream {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
+            // A sender that goes quiet without closing the connection ends the stream, rather
+            // than leaving it waiting for ever.
+            .timeout_per_read(Some(READ_TIMEOUT))
             .http_status_as_error(false)
             .build()
             .into();
@@ -718,6 +723,35 @@ mod tests {
         );
         // Addresses away from the local network are refused.
         assert!(renderer.set_uri("http://example.com/a.wav", "").is_err());
+    }
+
+    #[test]
+    fn a_sender_that_goes_quiet_ends_the_stream() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/L16;rate=44100;channels=2\r\n\r\n").unwrap();
+            stream.write_all(&[0u8; 64]).unwrap();
+            // Keeps the connection open without sending anything more.
+            thread::sleep(READ_TIMEOUT * 2);
+        });
+        let mut stream = AudioStream::open(&format!("http://127.0.0.1:{port}/a")).unwrap();
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let result = loop {
+            match stream.read(&mut out) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+        };
+        assert!(result.is_err());
+        assert!(started.elapsed() < READ_TIMEOUT * 2);
+        drop(stream);
+        sender.join().unwrap();
     }
 
     #[test]
