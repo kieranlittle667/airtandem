@@ -1,6 +1,6 @@
 # AirTandem user guide
 
-AirTandem sends audio from Windows to speakers on your network and on your computer. This guide covers version 0.1.
+AirTandem sends audio from Windows to speakers on your network and on your computer. This guide covers version 0.1. Press **Ctrl+Shift+T** in the main window to stop sending to every speaker. From another app, use **Ctrl+Alt+Shift+O** if global hotkeys are enabled.
 
 ## Contents
 
@@ -19,46 +19,46 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Playing from another computer](#playing-from-another-computer)
 - [Running in the background](#running-in-the-background)
 - [Keyboard shortcuts](#keyboard-shortcuts)
+- [Troubleshooting](#troubleshooting)
 - [Settings and logs](#settings-and-logs)
 - [Known limitations](#known-limitations)
 
 ## Requirements
 
-- Windows 11, or Windows 10 build 20348 or later. Capturing a single app needs these versions.
-- For network speakers, the computer and the speakers must be on the same network. The first time you turn on a network speaker, Windows may ask whether AirTandem can use the network. Allow it on private networks, or the speaker can't fetch the audio.
+Use Windows 11 for the x64 release. Capturing a single app or all system audio requires Windows build 20348 or later. Standard Windows 10 desktop releases fall below that minimum.
+
+For network playback, connect the PC and speakers to the same home network. If Windows prompts you for network access, allow AirTandem on your trusted private network. Some speakers need to connect back to the PC to fetch audio.
 
 ## Getting started
 
-1. Start AirTandem. It searches for speakers straight away, which takes a few seconds, then says how many it found.
-2. Press Ctrl+L to move to the Source list, and use the Up and Down arrows to choose what to send. Apps that are making sound say "playing" after their name.
-3. Press Tab to move to the Speakers list.
-4. Use the Up and Down arrows to find a speaker, then press Space to turn it on.
-5. Turn on as many other speakers as you like in the same way.
+1. [Download AirTandem for Windows](https://github.com/kieranlittle667/airtandem/releases/latest). Under **Assets**, choose the file ending in `windows-x64.zip`. Extract the ZIP.
+2. Start playing music in the app you want to hear, then run `AirTandem.exe`. Focus starts in **Speakers**. The network search takes a few seconds.
+3. Press **Ctrl+L** for **Source**. Use Up and Down to select your music app. If you use a screen reader, choosing the music app keeps speech from a separate screen reader out of the stream.
+4. Press Tab until you reach **Speakers**. You may hear **Now playing** on the way. Use Up and Down to find a speaker and press **Space**. Listen for its name followed by “on”.
+5. Repeat step 4 in the list for each additional speaker. Press **Space** again to disconnect just the selected speaker.
 
-To stop, press Space on each speaker again, or press Ctrl+Shift+T to turn them all off.
+**Before you quit**, press **Ctrl+Shift+T** if you want all speakers to stay off next time. By default, AirTandem reconnects speakers and can switch to **All system audio** if your previous source is unavailable. You can [turn off automatic reconnection](#turning-speakers-back-on-at-the-start).
 
 ## The main window
 
-From top to bottom, the window has:
+Use Tab to move forward and Shift+Tab to go back.
 
-- **Source**: what AirTandem sends.
-- **Now playing**: the track the source is playing, if it says. You can read it with the arrow keys but not change it.
-- **Speakers**: every speaker found. Each row gives the speaker's name, how AirTandem reaches it (AirPlay, Google Cast, UPnP or this computer), whether it's on, and its volume.
-- **Volume** and **Delay in milliseconds**: settings for the speaker selected in the Speakers list.
+- **Source** selects the audio to send.
+- **Now playing** is a read-only field. Use the arrow keys to review the track details.
+- **Speakers** lists each device, its connection type and its state. For example, “Kitchen, AirPlay, on, volume 25” means the kitchen speaker is connected and its volume is set to 25. AirTandem omits the volume when it doesn't know it.
+- **Volume** and **Delay in milliseconds** apply to the selected speaker.
 
-The status bar at the bottom shows the last message. Screen readers also announce these messages as they happen.
+The status bar shows the last message. AirTandem also sends status announcements to screen readers.
 
 ## Choosing what to send
 
-The Source list holds:
+Press **Ctrl+L** and use the arrow keys to choose a source. The selection takes effect immediately on every connected speaker.
 
-- **All system audio**: everything playing on the computer, except AirTandem itself. Because AirTandem leaves itself out, you can play to this computer's own speakers without an echo.
-- **Apps**: each app that has opened a sound session. Sending an app also sends anything it starts, so a browser's sound is captured even when it plays from a separate process.
-- **Inputs**: microphones and line inputs, listed as "Input:" followed by the device name.
+- **All system audio** sends everything playing on the computer except AirTandem's own output. This can include speech, calls and alerts.
+- **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name.
+- **Input** followed by a device name selects a microphone or line input.
 
-An app only appears once it has played sound since it started. If the app you want isn't there, play something in it, then press F5 to refresh the list.
-
-You can change the source while speakers are on. They carry on playing, now with the new source. AirTandem remembers the source you chose and selects it again next time, if it's available.
+AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**. AirTandem looks for the saved source at startup and when refreshing the list. If it can't find it, it selects **All system audio**. To avoid sharing other sounds while changing sources, turn all speakers off first.
 
 ## Turning speakers on and off
 
@@ -66,7 +66,7 @@ In the Speakers list, press Space or Enter to turn the selected speaker on or of
 
 Network speakers take a moment to connect. Their row says "connecting" until they start playing. If a speaker can't be reached, AirTandem says why and turns it off again.
 
-If someone else starts playing something else on a network speaker, or stops it from its own app, AirTandem notices within a few seconds, says so and marks the speaker as off.
+If another player takes over a network speaker or you stop playback in its own app, AirTandem usually announces the change within a few seconds and marks the speaker as off.
 
 AirPlay speakers don't always say when this happens. AirTandem turns one off when it closes the connection or stops checking AirTandem's clock for 10 seconds.
 
@@ -81,11 +81,11 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 
 ### AirPlay passwords
 
-If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. AirTandem remembers it in its settings file, so it isn't asked for again. If the password changes, AirTandem says the saved one wasn't accepted and asks again.
+If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. **AirTandem saves the password in plain text in `settings.json`.** Anyone who can read that file can read the password. If the password changes, AirTandem says the saved one wasn't accepted and asks again.
 
 ### Apple TVs and Macs
 
-Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. Choose Everyone or Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop and Handoff, Allow AirPlay for.
+Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. On a trusted home network, choose Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop and Handoff, Allow AirPlay for.
 
 ## What's playing
 
@@ -97,7 +97,7 @@ AirTandem can read what's playing from:
 - the window titles of foobar2000, Winamp, VLC, Spotify, MusicBee, AIMP, Chrome, Edge and Firefox
 - iTunes
 
-If an app gives nothing, speakers show the app's name instead. For all system audio, AirTandem uses whichever app Windows shows in its media controls. Inputs have no track details.
+If no track details are available, AirTandem sends the app's name instead. For all system audio, AirTandem uses whichever app Windows shows in its media controls. Inputs have no track details.
 
 ## Controlling playback from a speaker
 
@@ -108,7 +108,7 @@ While an AirPlay speaker is on, its own play, pause, next and previous buttons, 
 - For all system audio, the command goes to whichever app Windows shows in its media controls.
 - Inputs can't be controlled.
 
-A speaker's volume buttons change its volume in AirTandem, in steps of 5.
+Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjust it in steps of 5.
 
 UPnP, Google Cast and this computer's speakers can't send commands back.
 
@@ -122,13 +122,13 @@ The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arr
 
 ## Lining up speakers with a delay
 
-Network speakers buffer audio before they play, and different makes buffer different amounts. AirPlay speakers keep in step with each other, a couple of seconds behind. UPnP and Google Cast speakers can lag several seconds, and speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
+Network speakers buffer audio before they play, and different makes buffer different amounts. AirPlay typically adds a couple of seconds. UPnP and Google Cast speakers can lag several seconds, and speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
 
 1. Select the speaker that plays first, which is usually one on this computer.
-2. Move to Delay in milliseconds and type how long to hold it back. 1000 is one second.
+2. Move to Delay in milliseconds and enter a value from 0 to 5000. For example, if the PC plays half a second before the kitchen speaker, set the PC delay to 500.
 3. Turn the speaker off and on again. A new delay only applies the next time a speaker is turned on.
 
-AirTandem remembers each speaker's delay.
+AirTandem remembers each speaker's delay. Set it to 0 and reconnect to remove the extra delay. Timing can vary between devices, so exact synchronisation isn't guaranteed.
 
 ## Equaliser and balance
 
@@ -143,9 +143,9 @@ Raising several bands a long way can make loud music distort. If it does, lower 
 
 ## Turning speakers back on at the start
 
-Speakers that are on when you close AirTandem are turned on again the next time it starts, as soon as the search finds them. Their volume is set as before, and an AirPlay speaker whose volume you never set keeps its own.
+By default, AirTandem reconnects each speaker that was on when you quit as soon as it finds that speaker again. It restores local volume and any AirPlay volume you set. UPnP and Cast devices use their own current volume.
 
-To start with every speaker off, choose File, Turn speakers back on at start, so it's no longer checked.
+To check the source before anything plays, open **File** and untick **Turn speakers back on at start**. To leave speakers off for just the next launch, press **Ctrl+Shift+T** before you exit.
 
 ## Playing from another computer
 
@@ -157,7 +157,7 @@ AirTandem can also receive audio, so another computer can play through this one'
 
 The audio plays on the receiving computer's default sound device. The sender's Volume slider sets the level, and the receiving computer's own volume still applies. Most other apps that send to UPnP speakers can use it too, as long as they send WAV or uncompressed audio.
 
-AirTandem remembers whether receiving is on.
+Receiving is off by default. Once enabled, it stays enabled across restarts. Other devices on the network can send audio to this PC, so only use this on a trusted network. Untick **Receive audio from other computers** in the **File** menu to stop receiving.
 
 ## Running in the background
 
@@ -172,7 +172,7 @@ The icon's context menu has Show AirTandem, Turn all speakers off and Exit.
 
 ### Global hotkeys
 
-These work from any app, whether or not AirTandem's window is showing:
+Global hotkeys are on by default and work even when the window is hidden.
 
 | Action | Hotkey |
 | --- | --- |
@@ -205,13 +205,38 @@ To turn the hotkeys off, choose File, Use global hotkeys. If another app already
 | Open this guide | F1 |
 | Exit | Alt+F4 |
 
-All of these are also in the menus.
+The menus list the main window commands and their shortcuts.
+
+## Troubleshooting
+
+### My speaker is missing
+
+Check that the speaker is awake and on the same network as the PC. Guest Wi-Fi may prevent devices from finding one another. For Bluetooth headphones, connect them in Windows first. Press **F5** and wait for the search to finish.
+
+### I hear my screen reader through the speakers
+
+Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F5**, then press **Ctrl+L** and select that app. Check the selection before reconnecting speakers. If this happened at startup, [disable automatic reconnection](#turning-speakers-back-on-at-the-start).
+
+### The volume shortcut does nothing
+
+If an AirPlay speaker is on but its row has no volume, move the **Volume** slider to set an initial level. The global volume keys skip speakers with unknown levels. For UPnP and Cast, wait until the speaker connects and reports its volume.
+
+### I still need help
+
+[Report a problem on GitHub](https://github.com/kieranlittle667/airtandem/issues). Include the version from **Help**, **About AirTandem**, your Windows version, the source and speaker, and what happened. For screen reader issues, include the keys you pressed and what you heard.
 
 ## Settings and logs
 
-AirTandem keeps its settings in `%APPDATA%\AirTandem`. Choose File, Open settings folder to go there. AirPlay passwords are saved there as plain text, so anyone who can read your files can read them.
+Choose **File**, then **Open settings folder**. The default location is `%APPDATA%\AirTandem`. The folder contains `settings.json`, the log and, after you press F1, a copy of this guide called `guide.html`.
 
-Warnings are logged to `airtandem.log` in that folder. To log more, set the `AIRTANDEM_LOG` environment variable to `info` or `debug` before starting AirTandem.
+AirTandem logs warnings and errors to `airtandem.log`. For more detail, exit AirTandem, open PowerShell in the folder containing the executable and run these commands.
+
+```powershell
+$env:AIRTANDEM_LOG = 'debug'
+.\AirTandem.exe
+```
+
+Reproduce the problem, then exit and start AirTandem normally to return to the usual logging level. Review any log excerpt before sharing it. **Keep settings.json private** because it can contain AirPlay passwords.
 
 ## Known limitations
 
