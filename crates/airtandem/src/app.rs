@@ -92,6 +92,9 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
+    /// The speaker last told that a new delay waits until it's turned on again, so it's only
+    /// said once while its delay is changed.
+    delay_note_for: Option<String>,
     /// Takes play, pause and volume requests from AirPlay speakers.
     remote: Option<Remote>,
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
@@ -240,6 +243,7 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
+                delay_note_for: None,
                 remote: None,
                 remotes: Arc::default(),
                 muted: HashMap::new(),
@@ -659,7 +663,8 @@ impl App {
             .iter()
             .zip(before.gains)
             .map(|(hz, gain)| {
-                let label = if *hz >= 1000 { format!("{} kHz", hz / 1000) } else { format!("{hz} Hz") };
+                // The unit is in the name, since a screen reader only reads the slider's number.
+                let label = if *hz >= 1000 { format!("{} kHz, dB", hz / 1000) } else { format!("{hz} Hz, dB") };
                 slider(&label, -max, max, i32::from(gain))
             })
             .collect();
@@ -1206,15 +1211,24 @@ impl App {
     fn delay_changed(&self) {
         let Some(index) = self.selected() else { return };
         let delay = u32::try_from(self.delay.value().max(0)).unwrap_or(0);
-        let on = {
+        let (on, told) = {
             let mut state = self.state.borrow_mut();
             let id = state.speakers[index].id.clone();
             state.settings.speaker_mut(&id).delay_ms = delay;
-            state.speakers[index].is_on()
+            let on = state.speakers[index].is_on();
+            let told = state.delay_note_for.as_deref() == Some(id.as_str());
+            if on {
+                state.delay_note_for = Some(id);
+            }
+            (on, told)
         };
         self.save_settings();
-        if on {
-            self.frame.set_status_text("The new delay applies the next time this speaker is turned on.", 0);
+        let note = "The new delay applies the next time this speaker is turned on.";
+        if on && !told {
+            // Said once, so it doesn't talk over the value at every step.
+            self.say(note);
+        } else if on {
+            self.frame.set_status_text(note, 0);
         }
     }
 
