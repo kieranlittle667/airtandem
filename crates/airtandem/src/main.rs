@@ -6,6 +6,7 @@
 mod app;
 mod help;
 mod hotkeys;
+mod protect;
 mod receiving;
 mod settings;
 mod speakers;

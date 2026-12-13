@@ -33,8 +33,8 @@ pub struct Settings {
     pub source: String,
     /// By speaker id.
     pub speakers: BTreeMap<String, SpeakerSettings>,
-    /// AirPlay passwords, by speaker id.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// AirPlay passwords, by speaker id. Saved encrypted for this Windows account.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "crate::protect::passwords")]
     pub passwords: BTreeMap<String, String>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
@@ -109,8 +109,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings { source: "app:Spotify".into(), ..Settings::default() };
         settings.speaker_mut("uuid:abc").delay_ms = 250;
+        settings.passwords.insert("AA:BB".into(), "secret".into());
         settings.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), settings);
+        #[cfg(windows)]
+        assert!(!fs::read_to_string(dir.join(FILE)).unwrap().contains("secret"));
         fs::write(dir.join(FILE), "not json").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         assert!(dir.join("settings.damaged.json").exists());
