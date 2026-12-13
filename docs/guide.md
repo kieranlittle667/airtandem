@@ -37,7 +37,7 @@ For network playback, connect the PC and speakers to the same home network. If W
 4. Press Tab until you reach **Speakers**. You may hear **Now playing** on the way. Use Up and Down to find a speaker and press **Space**. Listen for its name followed by “on”.
 5. Repeat step 4 in the list for each additional speaker. Press **Space** again to disconnect just the selected speaker.
 
-**Before you quit**, press **Ctrl+Shift+T** if you want all speakers to stay off next time. By default, AirTandem reconnects speakers and can switch to **All system audio** if your previous source is unavailable. You can [turn off automatic reconnection](#turning-speakers-back-on-at-the-start).
+**Before you quit**, press **Ctrl+Shift+T** if you want all speakers to stay off next time. By default, AirTandem reconnects speakers when it starts, as long as it finds your previous source. You can [turn off automatic reconnection](#turning-speakers-back-on-at-the-start).
 
 ## The main window
 
@@ -145,6 +145,8 @@ Raising several bands a long way can make loud music distort. If it does, lower 
 
 By default, AirTandem reconnects each speaker that was on when you quit as soon as it finds that speaker again. It restores local volume and any AirPlay volume you set. UPnP and Cast devices use their own current volume.
 
+Speakers are only turned back on once AirTandem finds the source you last used. If that app isn't running or hasn't played anything yet, AirTandem says the speakers weren't turned back on and leaves them off. Start playing in the app and press **F5**, or press **Ctrl+L** and choose a source, and the speakers come back on.
+
 To check the source before anything plays, open **File** and untick **Turn speakers back on at start**. To leave speakers off for just the next launch, press **Ctrl+Shift+T** before you exit.
 
 ## Playing from another computer
@@ -215,7 +217,7 @@ Check that the speaker is awake and on the same network as the PC. Guest Wi-Fi m
 
 ### I hear my screen reader through the speakers
 
-Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F5**, then press **Ctrl+L** and select that app. Check the selection before reconnecting speakers. If this happened at startup, [disable automatic reconnection](#turning-speakers-back-on-at-the-start).
+Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F5**, then press **Ctrl+L** and select that app. Check the selection before turning speakers on again.
 
 ### The volume shortcut does nothing
 
