@@ -105,6 +105,8 @@ pub struct State {
     hotkeys: Option<Hotkeys>,
     /// Speakers that were on when AirTandem last closed, still to be turned on once found.
     reconnect: HashSet<String>,
+    /// Whether the user has been told speakers are waiting for the saved source.
+    reconnect_held: bool,
     /// Plays what other computers send, while turned on.
     receiving: Option<Receiving>,
 }
@@ -242,6 +244,7 @@ impl App {
                 tray: None,
                 hotkeys: None,
                 reconnect,
+                reconnect_held: false,
                 receiving: None,
             }),
         });
@@ -771,6 +774,8 @@ impl App {
         self.save_settings();
         self.restart_capture();
         self.read_track();
+        // Speakers held back for a missing source wait for this choice.
+        self.reconnect_found();
     }
 
     /// Captures the chosen source while any speaker is on, and nothing otherwise.
@@ -882,13 +887,44 @@ impl App {
         }
     }
 
+    /// Whether the source in use is the one that was saved, rather than All system audio in its
+    /// place because the saved one wasn't found.
+    fn saved_source_chosen(&self) -> bool {
+        let index = self.source.get_selection();
+        let state = self.state.borrow();
+        let saved = &state.settings.source;
+        // With nothing saved, the first source is the one the user had.
+        saved.is_empty() || index.and_then(|i| state.sources.get(i as usize)).is_some_and(|e| &e.key == saved)
+    }
+
     /// Turns back on the speakers that were on when AirTandem last closed, as each is found.
+    /// Only once the saved source is found or another is chosen: playing everything on this
+    /// computer to speakers around the house in its place could share far more than intended.
     fn reconnect_found(&self) {
+        if self.state.borrow().reconnect.is_empty() {
+            return;
+        }
+        if !self.saved_source_chosen() {
+            let (tell, source) = {
+                let mut state = self.state.borrow_mut();
+                let waiting = state.speakers.iter().any(|s| state.reconnect.contains(&s.id));
+                let tell = waiting && !state.reconnect_held;
+                state.reconnect_held |= tell;
+                let source = match state.settings.source.strip_prefix("app:") {
+                    Some(app) => app.to_owned(),
+                    None => "the saved source".to_owned(),
+                };
+                (tell, source)
+            };
+            if tell {
+                self.say(&format!(
+                    "Speakers weren't turned back on, because {source} wasn't found. Choose a source to turn them on."
+                ));
+            }
+            return;
+        }
         let due: Vec<String> = {
             let mut state = self.state.borrow_mut();
-            if state.reconnect.is_empty() {
-                return;
-            }
             let found: Vec<String> = state
                 .speakers
                 .iter()
