@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::{Arc, Mutex, PoisonError, mpsc},
@@ -97,6 +97,8 @@ pub struct State {
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
     /// only obeys speakers AirTandem is playing to.
     remotes: Arc<Mutex<HashSet<u32>>>,
+    /// AirPlay speakers muted from their own buttons, with the volume to go back to.
+    muted: HashMap<String, u8>,
     /// Stopped before the window goes, since a tick for a destroyed window crashes.
     timer: Option<Timer<Frame>>,
     /// Shows the window again once it's hidden. Removed before the window goes, or the app
@@ -240,6 +242,7 @@ impl App {
                 reading_track: false,
                 remote: None,
                 remotes: Arc::default(),
+                muted: HashMap::new(),
                 timer: None,
                 tray: None,
                 hotkeys: None,
@@ -445,8 +448,11 @@ impl App {
                     let volume = state.settings.speaker(&id).airplay_volume;
                     (id, volume)
                 };
+                let unmute = self.state.borrow().muted.get(&id).copied();
                 let volume = match (command, current) {
-                    (RemoteCommand::Mute, _) => 0,
+                    // The speaker's mute button turns it off and on again.
+                    (RemoteCommand::Mute, _) if unmute.is_some() => unmute.unwrap_or(0),
+                    (RemoteCommand::Mute, Some(current)) if current > 0 => 0,
                     (RemoteCommand::VolumeUp, Some(current)) => current.saturating_add(5).min(100),
                     (RemoteCommand::VolumeDown, Some(current)) => current.saturating_sub(5),
                     // Without a volume to step from, a guess could be far louder than now.
@@ -456,6 +462,9 @@ impl App {
                     }
                 };
                 self.set_speaker_volume(index, volume);
+                if command == RemoteCommand::Mute && unmute.is_none() {
+                    self.state.borrow_mut().muted.insert(id.clone(), current.unwrap_or(0));
+                }
                 if self.selected_id().as_deref() == Some(id.as_str()) {
                     self.volume.set_value(i32::from(volume));
                 }
@@ -1156,6 +1165,8 @@ impl App {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
             let speaker = &mut state.speakers[index];
+            // Any new volume ends a mute.
+            state.muted.remove(&speaker.id);
             if speaker.kind.keeps_volume() {
                 state.settings.speaker_mut(&speaker.id).volume = volume;
                 if let Power::On(Link::Local { gain, .. }) = &speaker.state {
