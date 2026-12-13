@@ -81,7 +81,7 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 
 ### AirPlay passwords
 
-If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. **AirTandem saves the password in plain text in `settings.json`.** Anyone who can read that file can read the password. If the password changes, AirTandem says the saved one wasn't accepted and asks again.
+If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. AirTandem saves the password in `settings.json`, encrypted so that only your Windows account on this computer can read it. If you copy the settings to another computer or account, AirTandem asks for the password again. If the password changes, AirTandem says the saved one wasn't accepted and asks again.
 
 ### Apple TVs and Macs
 
