@@ -134,7 +134,7 @@ AirTandem remembers each speaker's delay. Set it to 0 and reconnect to remove th
 
 Choose Source, Sound adjustments, or press Ctrl+E. The dialog has a slider for each of ten frequency bands, from 31 Hz to 16 kHz, and one for balance. Changes are heard straight away on every speaker, and AirTandem remembers them.
 
-- Each band goes from -12 to 12 decibels. 0 leaves it unchanged. Up raises a band and Down lowers it.
+- Each band goes from -12 to 12 decibels, and is named with its frequency and "dB", such as "31 Hz, dB". 0 leaves it unchanged. Up raises a band and Down lowers it.
 - Balance goes from -100, left only, to 100, right only. 0 is the middle.
 - Reset sets everything back to 0.
 - Press Escape or choose Close when you're done.
