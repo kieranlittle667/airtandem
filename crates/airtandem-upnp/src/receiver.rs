@@ -10,7 +10,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -36,6 +36,15 @@ const MAX_AGE_SECONDS: u64 = 1800;
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(300);
 /// The formats a sender may use.
 const SINK: &str = "http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,http-get:*:audio/wave:*,http-get:*:audio/L16:*";
+/// How many senders may be talking to this player at once.
+const MAX_CONNECTIONS: usize = 16;
+/// How long a sender has to send a whole request.
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// The sample rates a sender may use. Anything else is refused, since a tiny rate would make
+/// converting it to this computer's rate take vast amounts of memory.
+const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+/// The most channels a sender may use. Only the first two are played.
+const MAX_CHANNELS: u16 = 8;
 /// The longest request this player reads.
 const REQUEST_LIMIT: usize = 64 * 1024;
 /// How long the audio may stop arriving before playing it ends.
@@ -74,6 +83,7 @@ struct Shared {
     state: Mutex<State>,
     handler: Handler,
     stopped: AtomicBool,
+    connections: AtomicUsize,
 }
 
 impl Shared {
@@ -100,6 +110,7 @@ impl Receiver {
             state: Mutex::new(State { uri: String::new(), transport: Transport::Stopped, volume, muted: false }),
             handler,
             stopped: AtomicBool::new(false),
+            connections: AtomicUsize::new(0),
         });
         let serving = Arc::clone(&shared);
         thread::Builder::new().name("receiver http".into()).spawn(move || {
@@ -112,12 +123,20 @@ impl Receiver {
                 if !stream.peer_addr().is_ok_and(|a| is_local(a.ip())) {
                     continue;
                 }
+                if serving.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    serving.connections.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 let shared = Arc::clone(&serving);
-                let _ = thread::Builder::new().name("receiver request".into()).spawn(move || {
+                let spawned = thread::Builder::new().name("receiver request".into()).spawn(move || {
                     if let Err(error) = serve(stream, &shared) {
                         tracing::debug!(%error, "a request to the receiver failed");
                     }
+                    shared.connections.fetch_sub(1, Ordering::AcqRel);
                 });
+                if spawned.is_err() {
+                    serving.connections.fetch_sub(1, Ordering::AcqRel);
+                }
             }
         })?;
         let listening = ssdp_socket()?;
@@ -390,11 +409,13 @@ fn scpd(short: &str) -> Option<String> {
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(REQUEST_TIME))?;
+    // The whole request must arrive in time, not just each byte of it.
+    let deadline = Instant::now() + REQUEST_TIME;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > REQUEST_LIMIT {
+        if head.len() > REQUEST_LIMIT || Instant::now() > deadline {
             return Ok(());
         }
         stream.read_exact(&mut byte)?;
@@ -425,6 +446,11 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         return respond(&mut stream, "413 Payload Too Large", "text/plain", "");
     }
     let mut body = vec![0u8; length];
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Ok(());
+    }
+    stream.set_read_timeout(Some(left))?;
     stream.read_exact(&mut body)?;
     let action = header(&head, "soapaction")
         .unwrap_or_default()
@@ -580,6 +606,8 @@ impl AudioStream {
             return Err(Error::NotLocal);
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
+            // A redirect could lead away from the local network, past the check above.
+            .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(5)))
             // A sender that goes quiet without closing the connection ends the stream, rather
             // than leaving it waiting for ever.
@@ -632,6 +660,10 @@ impl AudioStream {
     }
 }
 
+fn usable(format: PcmFormat) -> bool {
+    RATES.contains(&format.rate) && (1..=MAX_CHANNELS).contains(&format.channels)
+}
+
 /// The format of raw 16-bit audio, from a type such as `audio/L16;rate=44100;channels=2`.
 fn l16_format(content_type: &str) -> Option<PcmFormat> {
     let mut parts = content_type.split(';').map(str::trim);
@@ -650,7 +682,7 @@ fn l16_format(content_type: &str) -> Option<PcmFormat> {
             _ => {}
         }
     }
-    (format.channels >= 1 && format.rate > 0).then_some(format)
+    usable(format).then_some(format)
 }
 
 /// Reads a WAV header up to the start of its audio. Only 16-bit PCM is accepted.
@@ -681,10 +713,11 @@ fn read_wav_header(reader: &mut dyn Read) -> Result<PcmFormat> {
             let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
             let bits = u16::from_le_bytes([body[14], body[15]]);
             // 1 is plain PCM; 0xFFFE is the extensible form, which holds PCM here too.
-            if !matches!(tag, 1 | 0xFFFE) || bits != 16 || channels == 0 || rate == 0 {
+            let found = PcmFormat { rate, channels, big_endian: false };
+            if !matches!(tag, 1 | 0xFFFE) || bits != 16 || !usable(found) {
                 return Err(unsupported());
             }
-            format = Some(PcmFormat { rate, channels, big_endian: false });
+            format = Some(found);
         }
     }
     Err(unsupported())
@@ -781,7 +814,37 @@ mod tests {
             Some(PcmFormat { rate: 44_100, channels: 2, big_endian: true })
         );
         assert_eq!(l16_format("audio/mpeg"), None);
+        assert_eq!(l16_format("audio/L16;rate=1;channels=2"), None);
+        assert_eq!(l16_format("audio/L16;rate=44100;channels=0"), None);
+        assert_eq!(l16_format("audio/L16;rate=44100;channels=200"), None);
         let mut mp3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00";
         assert!(read_wav_header(&mut mp3).is_err());
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let answer =
+                format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/b\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(answer.as_bytes()).unwrap();
+            drop(stream);
+            // Following the redirect would come back here.
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until {
+                if listener.accept().is_ok() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        });
+        assert!(AudioStream::open(&format!("http://127.0.0.1:{port}/a")).is_err());
+        assert!(!sender.join().unwrap(), "the redirect was followed");
     }
 }
