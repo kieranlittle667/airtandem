@@ -37,16 +37,26 @@ struct Inner {
 }
 
 impl Inner {
-    fn stop(&self) {
-        let old = self.playback.lock().unwrap_or_else(PoisonError::into_inner).take();
+    /// Stops what's playing. With `wait`, returns once it has stopped; otherwise it stops by
+    /// itself within a few seconds, so the window never waits on a sender that's gone quiet.
+    fn stop(&self, wait: bool) {
+        let mut playback = self.playback.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::end(playback.take(), wait);
+    }
+
+    fn end(old: Option<Playback>, wait: bool) {
         if let Some(old) = old {
             old.stop.store(true, Ordering::Release);
-            let _ = old.thread.join();
+            if wait {
+                let _ = old.thread.join();
+            }
         }
     }
 
     fn play(self: &Arc<Self>, uri: String) {
-        self.stop();
+        // Held throughout, so two senders starting at once can't leave one playing unseen.
+        let mut playback = self.playback.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::end(playback.take(), true);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let inner = Arc::clone(self);
@@ -66,9 +76,7 @@ impl Inner {
             }
         });
         match thread {
-            Ok(thread) => {
-                *self.playback.lock().unwrap_or_else(PoisonError::into_inner) = Some(Playback { stop, thread })
-            }
+            Ok(thread) => *playback = Some(Playback { stop, thread }),
             Err(error) => tracing::warn!(%error, "couldn't start receiving"),
         }
     }
@@ -121,7 +129,7 @@ impl Receiving {
         let handling = Arc::clone(&inner);
         let handler: ReceiverHandler = Arc::new(move |command| match command {
             ReceiverCommand::Play(uri) => handling.play(uri),
-            ReceiverCommand::Stop => handling.stop(),
+            ReceiverCommand::Stop => handling.stop(true),
             ReceiverCommand::Volume(volume) => {
                 handling.gain.set(f32::from(volume) / 100.0);
                 (handling.told)(Event::Volume(volume));
@@ -136,7 +144,7 @@ impl Receiving {
 impl Drop for Receiving {
     fn drop(&mut self) {
         tracing::debug!(port = self.receiver.port(), "stopping the receiver");
-        self.inner.stop();
+        self.inner.stop(false);
     }
 }
 
