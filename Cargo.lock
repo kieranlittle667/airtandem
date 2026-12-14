@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "airtandem-airplay",
  "airtandem-audio",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem-airplay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "airtandem-audio",
  "airtandem-mdns",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "airtandem-upnp",
  "tracing",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem-cast"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "airtandem-mdns",
  "native-tls",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem-mdns"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mdns-sd",
  "tracing",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "airtandem-upnp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "airtandem-upnp",
  "getrandom 0.4.4",
