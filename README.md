@@ -13,7 +13,7 @@ Use Windows 11. Capturing an app or the system mix requires Windows build 20348 
 3. Tab to **Speakers**, choose a speaker and press **Space**. Repeat for each room.
 4. Press **Ctrl+Shift+T** to turn all speakers off.
 
-AirTandem remembers which speakers were on when you quit. If your saved source is unavailable, it selects **All system audio**, which can include screen reader speech. The [user guide](docs/guide.md) explains how to turn off automatic reconnection. Press **F1** in the app for offline help.
+AirTandem remembers which speakers were on when you quit. If your saved source is unavailable, AirTandem waits for it. Press **F5** when it returns or **Ctrl+L** to choose another source. **All system audio** can include screen reader speech. The [user guide](docs/guide.md) explains how to turn off automatic reconnection. Press **F1** in the app for offline help.
 
 ## What can I play and where?
 
