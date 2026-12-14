@@ -78,6 +78,19 @@ struct SourceEntry {
     source: Source,
 }
 
+/// Only a fresh configuration defaults to all system audio.
+fn source_index(entries: &[SourceEntry], saved: &str) -> Option<usize> {
+    let key = if saved.is_empty() { "system" } else { saved };
+    entries.iter().position(|entry| entry.key == key)
+}
+
+/// Restart on loss or return of the source, or when the same app has a new process.
+fn source_refresh(previous: &[SourceEntry], entries: &[SourceEntry], saved: &str) -> (Option<usize>, bool) {
+    let before = source_index(previous, saved).map(|i| &previous[i].source);
+    let chosen = source_index(entries, saved);
+    (chosen, before != chosen.map(|i| &entries[i].source))
+}
+
 pub struct State {
     pub settings: Settings,
     pub dir: PathBuf,
@@ -752,38 +765,52 @@ impl App {
                 source: Source::Input { device: Some(device.id) },
             });
         }
-        let saved = self.state.borrow().settings.source.clone();
-        let chosen = entries.iter().position(|e| e.key == saved).unwrap_or(0);
-        self.source.clear();
-        for entry in &entries {
-            self.source.append(&entry.label);
-        }
-        self.source.set_selection(chosen as u32);
-        let changed = {
+        let (chosen, changed) = {
             let mut state = self.state.borrow_mut();
-            let before = state.sources.iter().find(|e| e.key == state.settings.source).map(|e| e.source.clone());
+            let result = source_refresh(&state.sources, &entries, &state.settings.source);
             state.sources = entries;
-            before != Some(state.sources[chosen].source.clone())
+            result
         };
+        self.show_sources(chosen);
         if changed {
             self.restart_capture();
         }
     }
 
-    fn chosen_source(&self) -> Option<(String, Source)> {
-        let index = self.source.get_selection()? as usize;
+    fn show_sources(&self, chosen: Option<usize>) {
         let state = self.state.borrow();
-        state.sources.get(index).map(|e| (e.label.clone(), e.source.clone()))
+        self.source.clear();
+        for entry in &state.sources {
+            self.source.append(&entry.label);
+        }
+        // Keep the placeholder outside the capture list so it can never start a stream.
+        let index = chosen.unwrap_or_else(|| {
+            self.source.append("Source unavailable");
+            state.sources.len()
+        });
+        self.source.set_selection(index as u32);
+    }
+
+    fn chosen_source(&self) -> Option<(String, Source)> {
+        let state = self.state.borrow();
+        let index = source_index(&state.sources, &state.settings.source)?;
+        let entry = &state.sources[index];
+        Some((entry.label.clone(), entry.source.clone()))
     }
 
     fn source_chosen(&self) {
         let Some(index) = self.source.get_selection() else { return };
-        {
+        let was_missing = {
             let mut state = self.state.borrow_mut();
             let Some(key) = state.sources.get(index as usize).map(|e| e.key.clone()) else { return };
+            let missing = source_index(&state.sources, &state.settings.source).is_none();
             state.settings.source = key;
             state.track = NowPlaying::default();
             state.track_shown = false;
+            missing
+        };
+        if was_missing {
+            self.show_sources(Some(index as usize));
         }
         self.save_settings();
         self.restart_capture();
@@ -807,7 +834,10 @@ impl App {
         if self.state.borrow().capture.is_some() {
             return true;
         }
-        let Some((label, source)) = self.chosen_source() else { return false };
+        let Some((label, source)) = self.chosen_source() else {
+            self.say("Source unavailable. Streaming paused. Press F5 to try again or Ctrl+L to choose a source.");
+            return false;
+        };
         let hub = Arc::clone(&self.state.borrow().hub);
         match Capture::start(source, hub) {
             Ok(capture) => {
@@ -901,16 +931,6 @@ impl App {
         }
     }
 
-    /// Whether the source in use is the one that was saved, rather than All system audio in its
-    /// place because the saved one wasn't found.
-    fn saved_source_chosen(&self) -> bool {
-        let index = self.source.get_selection();
-        let state = self.state.borrow();
-        let saved = &state.settings.source;
-        // With nothing saved, the first source is the one the user had.
-        saved.is_empty() || index.and_then(|i| state.sources.get(i as usize)).is_some_and(|e| &e.key == saved)
-    }
-
     /// Turns back on the speakers that were on when AirTandem last closed, as each is found.
     /// Only once the saved source is found or another is chosen: playing everything on this
     /// computer to speakers around the house in its place could share far more than intended.
@@ -918,7 +938,7 @@ impl App {
         if self.state.borrow().reconnect.is_empty() {
             return;
         }
-        if !self.saved_source_chosen() {
+        if self.chosen_source().is_none() {
             let (tell, source) = {
                 let mut state = self.state.borrow_mut();
                 let waiting = state.speakers.iter().any(|s| state.reconnect.contains(&s.id));
@@ -1340,9 +1360,9 @@ impl App {
     // What's playing.
 
     fn track_source(&self) -> TrackSource {
-        let Some(index) = self.source.get_selection() else { return TrackSource::Unknown };
         let state = self.state.borrow();
-        let Some(entry) = state.sources.get(index as usize) else { return TrackSource::Unknown };
+        let Some(index) = source_index(&state.sources, &state.settings.source) else { return TrackSource::Unknown };
+        let entry = &state.sources[index];
         match (&entry.source, entry.key.strip_prefix("app:")) {
             (Source::App { pid }, Some(name)) => TrackSource::App { name: name.to_owned(), pid: *pid },
             (Source::System, _) => TrackSource::System,
@@ -1502,4 +1522,35 @@ fn tray_icon() -> Option<Bitmap> {
         }
     }
     Bitmap::from_rgba(&pixels, SIZE, SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Source, SourceEntry, source_index, source_refresh};
+
+    fn entry(key: &str, source: Source) -> SourceEntry {
+        SourceEntry { key: key.into(), label: key.into(), source }
+    }
+
+    #[test]
+    fn missing_app_or_input_never_selects_system_audio() {
+        let entries = [entry("system", Source::System), entry("app:Other", Source::App { pid: 42 })];
+        assert_eq!(source_index(&entries, "app:Player"), None);
+        assert_eq!(source_index(&entries, "input:mic"), None);
+        assert_eq!(source_index(&entries, "system"), Some(0));
+        assert_eq!(source_index(&entries, ""), Some(0));
+    }
+
+    #[test]
+    fn refresh_follows_the_saved_app_across_a_failed_scan_and_new_pid() {
+        let saved = "app:Player";
+        let first = [entry("system", Source::System), entry(saved, Source::App { pid: 1 })];
+        let missing = &first[..1];
+        let back = [entry("system", Source::System), entry(saved, Source::App { pid: 3 })];
+        assert_eq!(source_refresh(&first, missing, saved), (None, true));
+        assert_eq!(source_refresh(missing, missing, saved), (None, false));
+        assert_eq!(source_refresh(missing, &back, saved), (Some(1), true));
+        assert_eq!(source_refresh(&first, &back, saved), (Some(1), true));
+        assert_eq!(source_refresh(&back, &back, saved), (Some(1), false));
+    }
 }
