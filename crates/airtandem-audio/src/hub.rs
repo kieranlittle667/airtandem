@@ -95,7 +95,7 @@ impl Hub {
             ready: Condvar::new(),
         });
         self.taps.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&shared));
-        Tap { shared, started: None, delivered: 0 }
+        Tap { shared, delay_ms: u64::from(delay_ms), started: None, delivered: 0 }
     }
 
     /// How many taps are still in use.
@@ -109,6 +109,7 @@ impl Hub {
 /// One speaker's share of the audio.
 pub struct Tap {
     shared: Arc<Shared>,
+    delay_ms: u64,
     /// When paced reading began.
     started: Option<Instant>,
     /// Samples handed out by paced reading.
@@ -124,6 +125,11 @@ impl Tap {
             *slot = sample;
         }
         count
+    }
+
+    /// How much of the queue is the speaker's configured delay, in milliseconds.
+    pub fn delay_ms(&self) -> u64 {
+        self.delay_ms
     }
 
     /// How much audio is waiting, in milliseconds.
