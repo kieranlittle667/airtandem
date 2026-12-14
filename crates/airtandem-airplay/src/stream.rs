@@ -306,6 +306,15 @@ pub struct PreparedClock {
     ssrc: u32,
 }
 
+fn trim_backlog(tap: &mut Tap) -> bool {
+    let delay_ms = tap.delay_ms();
+    if tap.queued_ms() > delay_ms + 400 {
+        tap.trim_to(delay_ms + 150);
+        return true;
+    }
+    false
+}
+
 fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Option<AudioCipher>) {
     let samples_per_packet = FRAMES_PER_PACKET as usize * 2;
     let mut samples = vec![0.0f32; samples_per_packet];
@@ -330,8 +339,7 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
             continue;
         }
         // The source and this clock drift apart a little; don't let audio pile up.
-        if tap.queued_ms() > 400 {
-            tap.trim_to(150);
+        if trim_backlog(&mut tap) {
             trims += 1;
         }
         let got = tap.take(&mut samples);
@@ -423,6 +431,18 @@ fn control_loop(shared: &Shared, socket: &UdpSocket, to: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimming_backlog_preserves_the_speaker_delay() {
+        let hub = airtandem_audio::Hub::new();
+        for delay in [0, 1000, 5000] {
+            let mut tap = hub.tap(delay);
+            assert!(!trim_backlog(&mut tap));
+            hub.push(&vec![0.5; SAMPLE_RATE as usize]); // Half a second of stereo audio.
+            assert!(trim_backlog(&mut tap));
+            assert_eq!(tap.queued_ms(), u64::from(delay) + 150);
+        }
+    }
 
     #[test]
     fn ntp_and_frames_convert_both_ways() {
