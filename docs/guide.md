@@ -58,7 +58,11 @@ Press **Ctrl+L** and use the arrow keys to choose a source. The selection takes 
 - **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name.
 - **Input** followed by a device name selects a microphone or line input.
 
-AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**. AirTandem looks for the saved source at startup and when refreshing the list. If it can't find it, it selects **All system audio**. To avoid sharing other sounds while changing sources, turn all speakers off first.
+AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**.
+
+If a refresh can't find your selected app or input, AirTandem pauses streaming and keeps your selection. With a speaker on, you'll hear “Source unavailable. Streaming paused.” Restore the input or start playback in the app and press **F5** to resume on the same speakers.
+
+To choose a different source, press **Ctrl+L**. Each arrow key changes the source immediately. Press **Ctrl+Shift+T** to turn off all speakers before browsing if you want to avoid sharing other sounds.
 
 ## Turning speakers on and off
 
