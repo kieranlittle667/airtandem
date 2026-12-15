@@ -59,6 +59,9 @@ pub struct Settings {
     pub receiver_id: String,
     /// The volume another computer last set, from 0 to 100.
     pub receiver_volume: Option<u8>,
+    /// Whether AirTandem doesn't look for a new version when it starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub updates_off: bool,
 }
 
 impl Settings {

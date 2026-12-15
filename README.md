@@ -27,6 +27,7 @@ AirTandem remembers which speakers were on when you quit. If your saved source i
 
 - [User guide and keyboard shortcuts](docs/guide.md)
 - [Building and testing AirTandem](docs/building.md)
+- [Publishing releases](docs/releasing.md)
 - [Report a problem](https://github.com/kieranlittle667/airtandem/issues) with your Windows and AirTandem versions, source app, speaker model and steps to reproduce it. For accessibility issues, include your screen reader and what it announced.
 
 AirTandem is written in Rust with [wxDragon](https://github.com/AllenDang/wxDragon) and released under the [MIT licence](LICENSE).

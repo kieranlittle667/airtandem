@@ -10,6 +10,7 @@ mod protect;
 mod receiving;
 mod settings;
 mod speakers;
+mod update;
 
 use homeport::Homeport;
 use logkeeper::Logkeeper;
@@ -40,6 +41,7 @@ fn main() {
         let window = app::App::open(settings, dir);
         window.start_timer();
         window.search();
+        update::at_startup(&window);
     });
     if let Err(error) = started {
         tracing::error!(%error, "couldn't start the interface");

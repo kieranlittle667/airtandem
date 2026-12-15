@@ -25,6 +25,7 @@ use crate::{
     receiving::{Event as ReceivingEvent, Receiving},
     settings::Settings,
     speakers::{self, ConnectError, Kind, Link, Speaker, State as Power},
+    update,
 };
 
 const ID_TOGGLE: i32 = 10_001;
@@ -41,6 +42,8 @@ const ID_SHOW: i32 = 10_011;
 const ID_RECONNECT: i32 = 10_012;
 const ID_SOUND: i32 = 10_013;
 const ID_RECEIVE: i32 = 10_014;
+const ID_UPDATE: i32 = 10_015;
+const ID_UPDATE_AT_START: i32 = 10_016;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -159,6 +162,9 @@ fn menu_bar() -> MenuBar {
     file.append(ID_HOTKEYS, "Use global hotkeys", "", ItemKind::Check);
     file.append(ID_RECONNECT, "Turn speakers back on at start", "", ItemKind::Check);
     file.append(ID_RECEIVE, "Receive audio from other computers", "", ItemKind::Check);
+    if update::available() {
+        file.append(ID_UPDATE_AT_START, "Check for updates at start", "", ItemKind::Check);
+    }
     file.append(ID_FOLDER, "Open settings folder", "", ItemKind::Normal);
     file.append(ID_EXIT, &menu_label("Exit", "Alt+F4"), "", ItemKind::Normal);
     let source = Menu::builder().build();
@@ -172,6 +178,7 @@ fn menu_bar() -> MenuBar {
     speakers.append(ID_SEARCH, &menu_label("Search for speakers and sources", "F5"), "", ItemKind::Normal);
     let help = Menu::builder().build();
     help.append(ID_GUIDE, &menu_label("User guide", "F1"), "", ItemKind::Normal);
+    help.append(ID_UPDATE, &menu_label("Check for updates", "Shift+F1"), "", ItemKind::Normal);
     help.append(ID_ABOUT, "About AirTandem", "", ItemKind::Normal);
     MenuBar::builder()
         .append(file, "&File")
@@ -281,6 +288,9 @@ impl App {
         app.use_hotkeys(hotkeys_on, false);
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
+            if update::available() {
+                bar.check_item(ID_UPDATE_AT_START, !app.state.borrow().settings.updates_off);
+            }
         }
         let receiver_on = app.state.borrow().settings.receiver_on;
         if receiver_on {
@@ -541,6 +551,23 @@ impl App {
             }
             ID_ABOUT => help::about(self),
             ID_GUIDE => help::show_guide(self),
+            ID_UPDATE => with_app(update::check_now),
+            ID_UPDATE_AT_START => {
+                let on = {
+                    let mut state = self.state.borrow_mut();
+                    state.settings.updates_off = !state.settings.updates_off;
+                    !state.settings.updates_off
+                };
+                if let Some(bar) = self.frame.get_menu_bar() {
+                    bar.check_item(ID_UPDATE_AT_START, on);
+                }
+                self.save_settings();
+                self.say(if on {
+                    "AirTandem will check for updates when it starts."
+                } else {
+                    "AirTandem won't check for updates when it starts."
+                });
+            }
             ID_FOLDER => help::open_folder(self),
             ID_HIDE => self.hide_window(),
             ID_SHOW => self.show_window(),
