@@ -1119,6 +1119,7 @@ impl App {
                 match error {
                     ConnectError::Password if still_wanted => self.ask_password(index, &name),
                     ConnectError::Password => {}
+                    ConnectError::Refused { mac, owner_only } => self.alert(&refused_message(&name, mac, owner_only)),
                     ConnectError::Failed(error) => self.say(&format!("Couldn't connect to {name}: {error}")),
                 }
             }
@@ -1522,6 +1523,26 @@ fn tray_icon() -> Option<Bitmap> {
         }
     }
     Bitmap::from_rgba(&pixels, SIZE, SIZE)
+}
+
+/// What to tell someone whose AirPlay speaker won't let AirTandem play, and which setting to
+/// change.
+fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
+    let why = if owner_only {
+        format!(
+            "{name} only accepts AirPlay from devices signed in to the same Apple Account, so AirTandem can't play to it."
+        )
+    } else {
+        format!("{name} only accepts AirPlay from devices it has paired with, which AirTandem can't do.")
+    };
+    let fix = if mac {
+        "On the Mac, open System Settings, choose General, then AirDrop & Handoff, and set \"Allow AirPlay for\" \
+         to \"Anyone on the Same Network\" or \"Everyone\"."
+    } else {
+        "In the speaker's AirPlay settings, allow anyone on the same network to play. On an Apple TV, this is \
+         Allow Access in Settings, AirPlay and HomeKit."
+    };
+    format!("{why}\n\n{fix} Then turn {name} on again.")
 }
 
 #[cfg(test)]

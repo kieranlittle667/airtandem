@@ -330,6 +330,12 @@ fn connect_cast(
 pub enum ConnectError {
     /// The AirPlay speaker wants a password, or a different one.
     Password,
+    /// The AirPlay speaker won't take audio from devices it hasn't paired with. `owner_only` means
+    /// it only takes it from devices signed in to its owner's account.
+    Refused {
+        mac: bool,
+        owner_only: bool,
+    },
     Failed(String),
 }
 
@@ -355,10 +361,17 @@ pub fn connect(
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
                     closer.close();
-                    let Some(renderer) = fallback else { return Err(ConnectError::Failed(error.to_string())) };
+                    let refused = match error {
+                        airtandem_airplay::Error::PairingNeeded => Some(false),
+                        airtandem_airplay::Error::OwnerOnly => Some(true),
+                        _ => None,
+                    }
+                    .map(|owner_only| ConnectError::Refused { mac: device.is_mac(), owner_only });
+                    let failed = |reason: String| refused.unwrap_or(ConnectError::Failed(reason));
+                    let Some(renderer) = fallback else { return Err(failed(error.to_string())) };
                     tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
                     connect_upnp(*renderer, hub, saved.delay_ms, track)
-                        .map_err(|upnp| ConnectError::Failed(format!("{error}, and over UPnP {upnp}")))
+                        .map_err(|upnp| failed(format!("{error}, and over UPnP {upnp}")))
                 }
             }
         }
