@@ -18,6 +18,7 @@ live-region = "0.3.3"
 logkeeper = "0.1.0"
 serde.workspace = true
 serde_json.workspace = true
+ship-shape = "0.6.1"
 tracing.workspace = true
 wx-utils = { version = "0.5.3" }
 wxdragon = { version = "0.9.25", default-features = false }
@@ -30,6 +31,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+minisign = "0.10"
 
 [build-dependencies]
 shipfitter = { version = "0.2.6", features = ["docs", "windows-resources"] }

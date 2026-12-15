@@ -19,6 +19,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Playing from another computer](#playing-from-another-computer)
 - [Running in the background](#running-in-the-background)
 - [Keyboard shortcuts](#keyboard-shortcuts)
+- [Updates](#updates)
 - [Troubleshooting](#troubleshooting)
 - [Settings and logs](#settings-and-logs)
 - [Known limitations](#known-limitations)
@@ -211,9 +212,20 @@ To turn the hotkeys off, choose File, Use global hotkeys. If another app already
 | Search for speakers and refresh sources | F5 |
 | Hide in the notification area | Ctrl+H |
 | Open this guide | F1 |
+| Check for updates | Shift+F1 |
 | Exit | Alt+F4 |
 
 The menus list the main window commands and their shortcuts.
+
+## Updates
+
+AirTandem checks for a new version when it starts. If there is one, it shows what's new and asks whether to install it. To check yourself, choose Help, Check for updates, or press Shift+F1.
+
+When you choose Yes, AirTandem downloads the new version and checks it against AirTandem's signing key before anything is changed. It then closes, puts the new version in its folder and starts again. Your settings are kept, and speakers that were on are turned back on unless you've turned that off. AirTandem needs to be able to write to its own folder to update, so keep it somewhere such as `C:\Apps\AirTandem` rather than Program Files.
+
+To stop the check at startup, choose File, Check for updates at start. Checking tells GitHub your network address and which version of AirTandem you have.
+
+Versions before 0.1.4 can't update themselves. Download the latest version once by hand, and it'll update itself from then on.
 
 ## Troubleshooting
 
