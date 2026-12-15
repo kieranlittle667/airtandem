@@ -89,7 +89,9 @@ If an AirPlay speaker needs a password, AirTandem asks for it the first time you
 
 ### Apple TVs and Macs
 
-Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. On a trusted home network, choose Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop and Handoff, Allow AirPlay for.
+Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. On a trusted home network, choose Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop & Handoff, Allow AirPlay for. Choose Anyone on the Same Network or Everyone.
+
+A Mac set to Current User only accepts devices signed in to the same Apple Account, which AirTandem can't be. If you turn on a Mac set like this, or an Apple TV that only accepts devices it has paired with, AirTandem shows a message saying which setting to change, instead of a general error.
 
 ## What's playing
 
@@ -223,6 +225,20 @@ Check that the speaker is awake and on the same network as the PC. Guest Wi-Fi m
 
 Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F5**, then press **Ctrl+L** and select that app. Check the selection before turning speakers on again.
 
+### I hear the app on this computer as well as the speakers
+
+AirTandem can't mute an app on this computer while it's being sent. Muting it in Windows would silence what goes to the speakers too. AirTandem still captures an app whichever output device it plays on, though, so if you have an output you don't listen to, you can send the app there:
+
+1. Press **Windows+R**, type `ms-settings:apps-volume` and press **Enter** to open the volume mixer in Settings.
+2. Find the app in the list of apps and expand it.
+3. Change its **Output device** to a device you don't listen to, such as a monitor without speakers.
+
+To hear the app on this computer again, set its output device back to **Default**. Windows remembers the choice, so AirTandem doesn't need to be running to undo it.
+
+This only works if the app uses Windows' default device. If the app has its own output setting, change that in the app instead. In foobar2000, for example, it's under File, Preferences, Playback, Output.
+
+If this computer has only one output device, there's nowhere else to send the app, and you'll hear it here as well. A virtual audio device, such as VB-Audio Virtual Cable, adds an output that nobody hears.
+
 ### The volume shortcut does nothing
 
 If an AirPlay speaker is on but its row has no volume, move the **Volume** slider to set an initial level. The global volume keys skip speakers with unknown levels. For UPnP and Cast, wait until the speaker connects and reports its volume.
@@ -247,7 +263,8 @@ Reproduce the problem, then exit and start AirTandem normally to return to the u
 ## Known limitations
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
-- Apple TVs and Macs that only allow devices on the same Apple account, or that ask for an on-screen code, can't be used yet.
+- Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs) for the setting to change.
+- AirTandem can't mute an app on this computer while sending it. See [I hear the app on this computer as well as the speakers](#i-hear-the-app-on-this-computer-as-well-as-the-speakers) for a workaround.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays WAV and uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.

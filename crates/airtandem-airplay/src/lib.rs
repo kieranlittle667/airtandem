@@ -40,12 +40,20 @@ pub struct AirPlayDevice {
     pub plain_audio: bool,
     /// Whether its features say it speaks AirPlay 2.
     pub airplay2: bool,
+    /// Whether it only lets in devices signed in to its owner's account, as a Mac does when
+    /// AirPlay is allowed for the current user only. Nothing else can pair with it.
+    pub owner_only: bool,
 }
 
 impl AirPlayDevice {
     /// Apple's own receivers, which are happier with AirPlay 2.
     fn is_apple(&self) -> bool {
         ["AppleTV", "AudioAccessory", "Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
+    }
+
+    /// Whether it's a Mac, whose AirPlay Receiver settings differ from an Apple TV's.
+    pub fn is_mac(&self) -> bool {
+        ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
     }
 
     /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1 or 2 forces one, for
@@ -89,8 +97,21 @@ fn features(text: &str) -> u64 {
     }
 }
 
+/// A hardware address without separators, in capitals, so `BE:D1:E5:BA:76:50` and `BED1E5BA7650`
+/// match.
+fn plain_id(id: &str) -> String {
+    id.chars().filter(char::is_ascii_hexdigit).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// The receivers whose AirPlay record says only their owner's devices may play. Only the newer
+/// `_airplay._tcp` record carries the access setting: `act=2` is a Mac's "Current User".
+fn owner_only_ids(found: &[airtandem_mdns::Found]) -> Vec<String> {
+    found.iter().filter(|f| f.txt("act") == Some("2")).filter_map(|f| f.txt("deviceid").map(plain_id)).collect()
+}
+
 /// Looks for receivers for up to `wait`.
 pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
+    let access = thread::spawn(move || owner_only_ids(&airtandem_mdns::browse("_airplay._tcp.local.", wait)));
     let mut devices: Vec<AirPlayDevice> = airtandem_mdns::browse("_raop._tcp.local.", wait)
         .into_iter()
         .map(|found| {
@@ -109,9 +130,14 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
                 needs_password: found.txt("pw").is_some_and(|p| p == "true" || p == "1"),
                 plain_audio: encryption.split(',').any(|e| e.trim() == "0"),
                 airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
+                owner_only: false,
             }
         })
         .collect();
+    let owner_only = access.join().unwrap_or_default();
+    for device in &mut devices {
+        device.owner_only = owner_only.contains(&plain_id(&device.id));
+    }
     devices.sort_by_key(|d| d.name.to_lowercase());
     devices
 }
@@ -131,6 +157,9 @@ pub enum Error {
     PasswordNeeded,
     /// The receiver only allows devices it has paired with, which AirTandem can't do yet.
     PairingNeeded,
+    /// The receiver only allows devices signed in to its owner's account, which AirTandem can't
+    /// be. A Mac does this when AirPlay is allowed for the current user only.
+    OwnerOnly,
     Failed(String),
 }
 
@@ -139,6 +168,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::PasswordNeeded => f.write_str("the speaker needs a password"),
             Self::PairingNeeded => f.write_str("the speaker only accepts devices paired with it"),
+            Self::OwnerOnly => f.write_str("the speaker only accepts devices signed in to its owner's account"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -569,6 +599,7 @@ impl Session {
         password: Option<&str>,
     ) -> Result<Self> {
         let mut last = Error::Failed("the speaker couldn't be set up".into());
+        let mut refused = false;
         for version in device.versions() {
             let setup = match version {
                 Version::One => setup_one(device, password),
@@ -582,9 +613,15 @@ impl Session {
                     if matches!(e, Error::PasswordNeeded) {
                         return Err(e);
                     }
+                    refused |= matches!(e, Error::PairingNeeded);
                     last = e;
                 }
             }
+        }
+        // The setting is read when speakers are found, so it may have changed since; that's why
+        // the connection is tried anyway.
+        if refused {
+            return Err(if device.owner_only { Error::OwnerOnly } else { Error::PairingNeeded });
         }
         Err(last)
     }
@@ -761,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn owner_only_receivers_are_found_by_hardware_address() {
+        let record = |act: &str| airtandem_mdns::Found {
+            instance: "Mac".into(),
+            host: "mac.local.".into(),
+            address: Ipv4Addr::LOCALHOST,
+            port: 7000,
+            txt: [("act".to_owned(), act.to_owned()), ("deviceid".to_owned(), "be:d1:e5:ba:76:50".to_owned())]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(owner_only_ids(&[record("2")]), vec!["BED1E5BA7650".to_owned()]);
+        assert!(owner_only_ids(&[record("0")]).is_empty());
+        assert_eq!(plain_id("BED1E5BA7650"), "BED1E5BA7650");
+    }
+
+    #[test]
     fn apple_tvs_try_airplay_2_first() {
         let device = AirPlayDevice {
             name: "Living Room".into(),
@@ -771,6 +824,7 @@ mod tests {
             needs_password: false,
             plain_audio: true,
             airplay2: true,
+            owner_only: false,
         };
         assert_eq!(device.versions(), vec![Version::Two, Version::One]);
         let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };
