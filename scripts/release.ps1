@@ -18,7 +18,7 @@ Copy-Item LICENSE, README.md $stage
 
 # The updater looks for exactly this name, so don't add the version to it.
 $zip = Join-Path $out 'AirTandem-windows-x64.zip'
-Remove-Item $zip, "$zip.minisig" -Force -ErrorAction SilentlyContinue
+Remove-Item $zip, "$zip.minisig", "$zip.minisig2" -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
 
 $key = if ($env:AIRTANDEM_MINISIGN_KEY) { $env:AIRTANDEM_MINISIGN_KEY } else { Join-Path $HOME '.minisign\airtandem.key' }
@@ -27,9 +27,12 @@ if (-not (Test-Path $key)) { throw "There's no signing key at $key." }
 # Asks for the key's password.
 minisign -S -s $key -m $zip -t "AirTandem $version"
 if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
+# minisign 2 writes post-quantum signatures to .minisig2, but the updater looks for .minisig.
+if (Test-Path "$zip.minisig2") { Move-Item "$zip.minisig2" "$zip.minisig" -Force }
+if (-not (Test-Path "$zip.minisig")) { throw "minisign didn't write $zip.minisig." }
 $public = Get-Content update/minisign.pub | Where-Object { $_.Trim() -and -not $_.StartsWith('#') -and -not $_.StartsWith('untrusted comment:') } | Select-Object -First 1
 if (-not $public) { throw 'update/minisign.pub has no key, so copies built from this would ignore the signature.' }
-minisign -V -P $public.Trim() -m $zip
+minisign -V -P $public.Trim() -m $zip -x "$zip.minisig"
 if ($LASTEXITCODE -ne 0) { throw "The signature doesn't match update/minisign.pub." }
 
 Write-Host "Ready to upload for v${version}:"
