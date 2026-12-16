@@ -17,6 +17,11 @@ use logkeeper::Logkeeper;
 use settings::Settings;
 
 fn main() {
+    // An update is unpacked by Windows PowerShell, which inherits this. Started from PowerShell 7,
+    // it points at PowerShell 7's modules, whose Expand-Archive fails in Windows PowerShell, so the
+    // update never lands. Without it, Windows PowerShell uses its own.
+    // SAFETY: nothing else is running yet to read or change the environment.
+    unsafe { std::env::remove_var("PSModulePath") };
     let dir = match Homeport::new("AirTandem").with_config_override("AIRTANDEM_CONFIG_DIR").create_config_dir() {
         Ok(dir) => dir,
         Err(error) => {
