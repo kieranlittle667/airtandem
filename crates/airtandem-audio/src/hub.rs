@@ -104,6 +104,16 @@ impl Hub {
         taps.retain(|weak| weak.strong_count() > 0);
         taps.len()
     }
+
+    /// How much audio is waiting in the fullest tap, for a source that could run ahead.
+    pub fn queued_ms(&self) -> u64 {
+        let taps = self.taps.lock().unwrap_or_else(PoisonError::into_inner);
+        let queued = |shared: Arc<Shared>| {
+            let samples = shared.queue.lock().unwrap_or_else(PoisonError::into_inner).samples.len();
+            (samples / CHANNELS) as u64 * 1000 / SAMPLE_RATE as u64
+        };
+        taps.iter().filter_map(Weak::upgrade).map(queued).max().unwrap_or(0)
+    }
 }
 
 /// One speaker's share of the audio.

@@ -11,6 +11,7 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -34,6 +35,8 @@ const SSDP_PORT: u16 = 1900;
 const MAX_AGE_SECONDS: u64 = 1800;
 /// How often this player reminds the network it's here.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(300);
+/// How often this player looks for networks joined since it started.
+const NETWORKS_EVERY: Duration = Duration::from_secs(10);
 /// The formats a sender may use.
 const SINK: &str = "http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,http-get:*:audio/wave:*,http-get:*:audio/L16:*";
 /// How many senders may be talking to this player at once.
@@ -47,6 +50,8 @@ const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 const MAX_CHANNELS: u16 = 8;
 /// The longest request this player reads.
 const REQUEST_LIMIT: usize = 64 * 1024;
+/// A WAV file claiming at least this many bytes of audio is a live stream.
+const ENDLESS: u32 = 0x7FFF_0000;
 /// How long the audio may stop arriving before playing it ends.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -56,11 +61,11 @@ pub enum Command {
     /// Start playing this address.
     Play(String),
     Stop,
-    /// From 0 to 100.
-    Volume(u8),
+    /// The volume, from 0 to 100, and whether it's muted.
+    Volume(u8, bool),
 }
 
-/// Told about each command, on the receiver's own threads.
+/// Told about each command in the order they came, on a thread of the receiver's own.
 pub type Handler = Arc<dyn Fn(Command) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +79,17 @@ struct State {
     transport: Transport,
     volume: u8,
     muted: bool,
+    /// Commands on their way to the handler. Sent while the state is locked, so they arrive in
+    /// the order they took effect. Taken away when the receiver is dropped.
+    commands: Option<mpsc::Sender<Command>>,
+}
+
+impl State {
+    fn tell(&self, command: Command) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(command);
+        }
+    }
 }
 
 struct Shared {
@@ -81,7 +97,6 @@ struct Shared {
     udn: String,
     port: u16,
     state: Mutex<State>,
-    handler: Handler,
     stopped: AtomicBool,
     connections: AtomicUsize,
 }
@@ -103,15 +118,30 @@ impl Receiver {
     pub fn start(name: &str, udn: &str, volume: u8, handler: Handler) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         let port = listener.local_addr()?.port();
+        let listening = ssdp_socket()?;
+        let (commands, waiting) = mpsc::channel();
+        // Apart from the requests, so a slow start doesn't make the sender give up.
+        thread::Builder::new().name("receiver commands".into()).spawn(move || {
+            for command in waiting {
+                handler(command);
+            }
+        })?;
         let shared = Arc::new(Shared {
             name: name.to_owned(),
             udn: udn.to_owned(),
             port,
-            state: Mutex::new(State { uri: String::new(), transport: Transport::Stopped, volume, muted: false }),
-            handler,
+            state: Mutex::new(State {
+                uri: String::new(),
+                transport: Transport::Stopped,
+                volume,
+                muted: false,
+                commands: Some(commands),
+            }),
             stopped: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
         });
+        // Dropped if anything below fails, which stops what has started.
+        let receiver = Self { shared: Arc::clone(&shared) };
         let serving = Arc::clone(&shared);
         thread::Builder::new().name("receiver http".into()).spawn(move || {
             for stream in listener.incoming() {
@@ -139,7 +169,6 @@ impl Receiver {
                 }
             }
         })?;
-        let listening = ssdp_socket()?;
         let answering = Arc::clone(&shared);
         thread::Builder::new().name("receiver ssdp".into()).spawn(move || answer_searches(&listening, &answering))?;
         let announcing = Arc::clone(&shared);
@@ -154,7 +183,7 @@ impl Receiver {
             }
         })?;
         tracing::info!(port, "the receiver is listening");
-        Ok(Self { shared })
+        Ok(receiver)
     }
 
     /// Lets another thread say when the audio stops.
@@ -185,6 +214,7 @@ impl Status {
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Relaxed);
+        self.shared.lock().commands = None;
         announce(&self.shared, "ssdp:byebye");
         // Wakes the HTTP thread, so it sees it should stop.
         let _ = TcpStream::connect_timeout(
@@ -200,17 +230,19 @@ fn ssdp_socket() -> io::Result<UdpSocket> {
     socket.set_reuse_address(true)?;
     socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, SSDP_PORT)).into())?;
     let socket: UdpSocket = socket.into();
-    let addresses = own_addresses();
-    if addresses.is_empty() {
-        socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)?;
-    }
-    for address in addresses {
-        if let Err(error) = socket.join_multicast_v4(&GROUP, &address) {
-            tracing::debug!(%error, %address, "couldn't listen for searches on one network");
-        }
-    }
+    join_networks(&socket);
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
     Ok(socket)
+}
+
+/// Listens for searches on every network this computer is on now. Joining one again is refused,
+/// which does no harm.
+fn join_networks(socket: &UdpSocket) {
+    for address in own_addresses() {
+        if socket.join_multicast_v4(&GROUP, &address).is_ok() {
+            tracing::debug!(%address, "listening for searches");
+        }
+    }
 }
 
 fn own_addresses() -> Vec<Ipv4Addr> {
@@ -245,7 +277,13 @@ fn usn(shared: &Shared, target: &str) -> String {
 
 fn answer_searches(socket: &UdpSocket, shared: &Shared) {
     let mut buffer = [0u8; 2048];
+    let mut joined = Instant::now();
     while !shared.stopped.load(Ordering::Relaxed) {
+        // Windows forgets a network once it's left, such as when Wi-Fi drops out for a moment.
+        if joined.elapsed() >= NETWORKS_EVERY {
+            join_networks(socket);
+            joined = Instant::now();
+        }
         let Ok((length, from)) = socket.recv_from(&mut buffer) else { continue };
         if !is_local(from.ip()) {
             continue;
@@ -466,8 +504,8 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         p if p.starts_with("/cm") => CM,
         _ => AV,
     };
-    let (out, command) = match control(shared, &action, &arg) {
-        Ok(answer) => answer,
+    let out = match control(shared, &action, &arg) {
+        Ok(out) => out,
         Err((code, description)) => {
             return respond(
                 &mut stream,
@@ -482,18 +520,15 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         "200 OK",
         "text/xml; charset=\"utf-8\"",
         &envelope(&format!("<u:{action}Response xmlns:u=\"{service}\">{out}</u:{action}Response>")),
-    )?;
-    // Told after answering, so a slow start doesn't make the sender give up.
-    if let Some(command) = command {
-        (shared.handler)(command);
-    }
-    Ok(())
+    )
 }
 
-type Answer = std::result::Result<(String, Option<Command>), (u16, &'static str)>;
-
 /// Carries out one action and says what to answer.
-fn control(shared: &Shared, action: &str, arg: &dyn Fn(&str) -> String) -> Answer {
+fn control(
+    shared: &Shared,
+    action: &str,
+    arg: &dyn Fn(&str) -> String,
+) -> std::result::Result<String, (u16, &'static str)> {
     let mut state = shared.lock();
     let answer = match action {
         "SetAVTransportURI" => {
@@ -509,71 +544,69 @@ fn control(shared: &Shared, action: &str, arg: &dyn Fn(&str) -> String) -> Answe
             if !usable {
                 return Err((714, "Illegal MIME-type"));
             }
-            let playing = state.transport == Transport::Playing;
             state.uri = uri.clone();
             // A new address while playing switches straight to it, as most players do.
-            (String::new(), playing.then_some(Command::Play(uri)))
+            if state.transport == Transport::Playing {
+                state.tell(Command::Play(uri));
+            }
+            String::new()
         }
         "Play" => {
             if state.uri.is_empty() {
                 return Err((701, "Transition not available"));
             }
-            state.transport = Transport::Playing;
-            (String::new(), Some(Command::Play(state.uri.clone())))
+            // Senders often ask for this after giving an address that is already playing.
+            if state.transport != Transport::Playing {
+                state.transport = Transport::Playing;
+                state.tell(Command::Play(state.uri.clone()));
+            }
+            String::new()
         }
         "Stop" | "Pause" => {
             state.transport = Transport::Stopped;
-            (String::new(), Some(Command::Stop))
+            state.tell(Command::Stop);
+            String::new()
         }
         "GetTransportInfo" => {
             let current = match state.transport {
                 Transport::Playing => "PLAYING",
                 Transport::Stopped => "STOPPED",
             };
-            (
-                format!(
-                    "<CurrentTransportState>{current}</CurrentTransportState>\
-                     <CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
-                ),
-                None,
+            format!(
+                "<CurrentTransportState>{current}</CurrentTransportState>\
+                 <CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>"
             )
         }
-        "GetMediaInfo" => (
-            format!(
-                "<NrTracks>{}</NrTracks><MediaDuration>NOT_IMPLEMENTED</MediaDuration><CurrentURI>{}</CurrentURI>\
-                 <CurrentURIMetaData></CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>\
-                 <PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>\
-                 <WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
-                u8::from(!state.uri.is_empty()),
-                escape(&state.uri)
-            ),
-            None,
+        "GetMediaInfo" => format!(
+            "<NrTracks>{}</NrTracks><MediaDuration>NOT_IMPLEMENTED</MediaDuration><CurrentURI>{}</CurrentURI>\
+             <CurrentURIMetaData></CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>\
+             <PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>\
+             <WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
+            u8::from(!state.uri.is_empty()),
+            escape(&state.uri)
         ),
-        "GetPositionInfo" => (
-            format!(
-                "<Track>{}</Track><TrackDuration>NOT_IMPLEMENTED</TrackDuration><TrackMetaData></TrackMetaData>\
-                 <TrackURI>{}</TrackURI><RelTime>NOT_IMPLEMENTED</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>\
-                 <RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>",
-                u8::from(!state.uri.is_empty()),
-                escape(&state.uri)
-            ),
-            None,
+        "GetPositionInfo" => format!(
+            "<Track>{}</Track><TrackDuration>NOT_IMPLEMENTED</TrackDuration><TrackMetaData></TrackMetaData>\
+             <TrackURI>{}</TrackURI><RelTime>NOT_IMPLEMENTED</RelTime><AbsTime>NOT_IMPLEMENTED</AbsTime>\
+             <RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>",
+            u8::from(!state.uri.is_empty()),
+            escape(&state.uri)
         ),
-        "GetVolume" => (format!("<CurrentVolume>{}</CurrentVolume>", state.volume), None),
+        "GetVolume" => format!("<CurrentVolume>{}</CurrentVolume>", state.volume),
         "SetVolume" => {
             let volume = arg("DesiredVolume").trim().parse::<u32>().map_err(|_| (402, "Invalid Args"))?.min(100) as u8;
             state.volume = volume;
-            let heard = if state.muted { 0 } else { volume };
-            (String::new(), Some(Command::Volume(heard)))
+            state.tell(Command::Volume(volume, state.muted));
+            String::new()
         }
-        "GetMute" => (format!("<CurrentMute>{}</CurrentMute>", u8::from(state.muted)), None),
+        "GetMute" => format!("<CurrentMute>{}</CurrentMute>", u8::from(state.muted)),
         "SetMute" => {
             let wanted = arg("DesiredMute");
             state.muted = matches!(wanted.trim(), "1" | "true" | "True");
-            let heard = if state.muted { 0 } else { state.volume };
-            (String::new(), Some(Command::Volume(heard)))
+            state.tell(Command::Volume(state.volume, state.muted));
+            String::new()
         }
-        "GetProtocolInfo" => (format!("<Source></Source><Sink>{}</Sink>", escape(SINK)), None),
+        "GetProtocolInfo" => format!("<Source></Source><Sink>{}</Sink>", escape(SINK)),
         _ => return Err((401, "Invalid Action")),
     };
     Ok(answer)
@@ -584,6 +617,8 @@ pub struct AudioStream {
     reader: Box<dyn Read + Send>,
     format: PcmFormat,
     pending: Vec<u8>,
+    /// The bytes of audio still to come, if the sender said how long it is.
+    remaining: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -621,12 +656,19 @@ impl AudioStream {
         }
         let content_type =
             response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
         let mut reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
-        let format = match l16_format(&content_type) {
-            Some(format) => format,
+        let (format, remaining) = match l16_format(&content_type) {
+            Some(format) => (format, length.filter(|length| (1..u64::from(ENDLESS)).contains(length))),
             None => read_wav_header(&mut reader)?,
         };
-        Ok(Self { reader, format, pending: Vec::new() })
+        Ok(Self { reader, format, pending: Vec::new(), remaining })
+    }
+
+    /// Whether this is something with an end, such as a file, which can arrive faster than it
+    /// plays. A live stream comes at the speed it's played.
+    pub fn is_finite(&self) -> bool {
+        self.remaining.is_some()
     }
 
     pub fn rate(&self) -> u32 {
@@ -637,12 +679,20 @@ impl AudioStream {
     pub fn read(&mut self, out: &mut Vec<f32>) -> io::Result<usize> {
         out.clear();
         let mut buffer = [0u8; 8192];
-        let n = self.reader.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(0);
-        }
-        self.pending.extend_from_slice(&buffer[..n]);
         let frame = 2 * usize::from(self.format.channels);
+        // One read can bring less than a frame, which isn't the end of the stream.
+        while self.pending.len() < frame {
+            // A WAV file can have more after its audio, which isn't to be played.
+            let most = self.remaining.map_or(buffer.len(), |left| left.min(buffer.len() as u64) as usize);
+            let n = self.reader.read(&mut buffer[..most])?;
+            if n == 0 {
+                return Ok(0);
+            }
+            if let Some(left) = &mut self.remaining {
+                *left -= n as u64;
+            }
+            self.pending.extend_from_slice(&buffer[..n]);
+        }
         let whole = self.pending.len() / frame * frame;
         for chunk in self.pending[..whole].chunks_exact(frame) {
             let sample = |i: usize| {
@@ -685,8 +735,9 @@ fn l16_format(content_type: &str) -> Option<PcmFormat> {
     usable(format).then_some(format)
 }
 
-/// Reads a WAV header up to the start of its audio. Only 16-bit PCM is accepted.
-fn read_wav_header(reader: &mut dyn Read) -> Result<PcmFormat> {
+/// Reads a WAV header up to the start of its audio, and returns how many bytes of audio follow,
+/// or `None` if it's endless. Only 16-bit PCM is accepted.
+fn read_wav_header(reader: &mut dyn Read) -> Result<(PcmFormat, Option<u64>)> {
     let unsupported = || Error::Invalid("only 16-bit WAV or L16 audio can be played".into());
     let mut riff = [0u8; 12];
     reader.read_exact(&mut riff).map_err(|e| Error::Network(e.to_string()))?;
@@ -700,7 +751,9 @@ fn read_wav_header(reader: &mut dyn Read) -> Result<PcmFormat> {
         reader.read_exact(&mut chunk).map_err(|e| Error::Network(e.to_string()))?;
         let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         if &chunk[..4] == b"data" {
-            return format.ok_or_else(unsupported);
+            // Live streams give a size of nothing, or about as much as fits.
+            let length = (1..ENDLESS).contains(&size).then_some(u64::from(size));
+            return format.map(|format| (format, length)).ok_or_else(unsupported);
         }
         if size > 1 << 16 {
             return Err(unsupported());
@@ -736,6 +789,16 @@ mod tests {
         (Receiver::start("Test receiver", &udn, 40, handler).unwrap(), heard)
     }
 
+    /// What the handler has been told, once there have been `count` commands and no more follow.
+    fn wait_for(heard: &Mutex<Vec<Command>>, count: usize) -> Vec<Command> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while heard.lock().unwrap().len() < count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        heard.lock().unwrap().clone()
+    }
+
     #[test]
     fn a_sender_can_control_it() {
         let (receiver, heard) = receiver();
@@ -751,11 +814,47 @@ mod tests {
         renderer.stop().unwrap();
         assert_eq!(renderer.state().unwrap(), crate::TransportState::Stopped);
         assert_eq!(
-            *heard.lock().unwrap(),
-            vec![Command::Play("http://192.168.1.2:8000/a.wav".into()), Command::Volume(25), Command::Stop]
+            wait_for(&heard, 3),
+            vec![Command::Play("http://192.168.1.2:8000/a.wav".into()), Command::Volume(25, false), Command::Stop]
         );
         // Addresses away from the local network are refused.
         assert!(renderer.set_uri("http://example.com/a.wav", "").is_err());
+    }
+
+    #[test]
+    fn an_address_given_while_playing_starts_once() {
+        let (receiver, heard) = receiver();
+        let nothing = |_: &str| String::new();
+        let act = |action: &str, value: &str| {
+            let value = value.to_owned();
+            control(&receiver.shared, action, &move |_| value.clone()).unwrap();
+        };
+        act("SetAVTransportURI", "http://192.168.1.2:8000/a.wav");
+        act("Play", "1");
+        // As a second sender does when it takes over.
+        act("SetAVTransportURI", "http://192.168.1.3:8000/b.wav");
+        act("Play", "1");
+        let told = wait_for(&heard, 2);
+        assert_eq!(
+            told,
+            vec![
+                Command::Play("http://192.168.1.2:8000/a.wav".into()),
+                Command::Play("http://192.168.1.3:8000/b.wav".into())
+            ]
+        );
+        assert!(control(&receiver.shared, "GetTransportInfo", &nothing).unwrap().contains("PLAYING"));
+        // Once it has ended, Play starts it again.
+        receiver.status().stopped("http://192.168.1.3:8000/b.wav");
+        act("Play", "1");
+        assert_eq!(wait_for(&heard, 3).len(), 3);
+    }
+
+    #[test]
+    fn muting_leaves_the_volume_alone() {
+        let (receiver, heard) = receiver();
+        control(&receiver.shared, "SetMute", &|_| "1".into()).unwrap();
+        control(&receiver.shared, "SetMute", &|_| "0".into()).unwrap();
+        assert_eq!(wait_for(&heard, 2), vec![Command::Volume(40, true), Command::Volume(40, false)]);
     }
 
     #[test]
@@ -802,9 +901,10 @@ mod tests {
         wav.extend_from_slice(b"data\xff\xff\xff\xff");
         wav.extend_from_slice(&16384i16.to_le_bytes());
         let mut reader = std::io::Cursor::new(wav);
-        let format = read_wav_header(&mut reader).unwrap();
+        let (format, remaining) = read_wav_header(&mut reader).unwrap();
         assert_eq!(format, PcmFormat { rate: 48_000, channels: 1, big_endian: false });
-        let mut stream = AudioStream { reader: Box::new(reader), format, pending: Vec::new() };
+        assert_eq!(remaining, None);
+        let mut stream = AudioStream { reader: Box::new(reader), format, pending: Vec::new(), remaining };
         let mut out = Vec::new();
         assert_eq!(stream.read(&mut out).unwrap(), 2);
         assert_eq!(out, vec![0.5, 0.5]);
@@ -819,6 +919,37 @@ mod tests {
         assert_eq!(l16_format("audio/L16;rate=44100;channels=200"), None);
         let mut mp3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00";
         assert!(read_wav_header(&mut mp3).is_err());
+    }
+
+    /// Gives one byte at a time, as a slow network can.
+    struct Trickle(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let most = out.len().min(1);
+            self.0.read(&mut out[..most])
+        }
+    }
+
+    #[test]
+    fn small_reads_do_not_end_the_audio_and_what_follows_it_is_not_played() {
+        let mut bytes = Vec::new();
+        for sample in [16384i16, -16384, 8192, -8192] {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"LIST\x04\x00\x00\x00abcd");
+        let mut stream = AudioStream {
+            reader: Box::new(Trickle(std::io::Cursor::new(bytes))),
+            format: PcmFormat { rate: 44_100, channels: 2, big_endian: false },
+            pending: Vec::new(),
+            remaining: Some(8),
+        };
+        let mut out = Vec::new();
+        let mut all = Vec::new();
+        while stream.read(&mut out).unwrap() > 0 {
+            all.extend_from_slice(&out);
+        }
+        assert_eq!(all, vec![0.5, -0.5, 0.25, -0.25]);
     }
 
     #[test]
