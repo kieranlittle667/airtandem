@@ -214,8 +214,38 @@ fn run_connection(
     let _ = stream.get_ref().shutdown(std::net::Shutdown::Both);
 }
 
+/// Whether a media status is about our stream, rather than what the device was playing before, and
+/// if so whether it's loading. `None` if it's about something else.
+fn load_answer(payload: &Value, request: u32, url: &str) -> Option<Result<Option<i64>>> {
+    let status = payload["status"].as_array()?.first()?;
+    if payload["requestId"].as_u64() != Some(u64::from(request)) && status["media"]["contentId"] != url {
+        return None;
+    }
+    if status["playerState"] == "IDLE" && status["idleReason"] == "ERROR" {
+        return Some(Err(Error::Refused("it couldn't play the stream".into())));
+    }
+    Some(Ok(status["mediaSessionId"].as_i64()))
+}
+
+/// Whether a media status means our stream has ended or something else has replaced it. `ours` is
+/// the number the device gave our stream. It counts up, so a lower one is what played before.
+fn has_ended(payload: &Value, ours: Option<i64>, url: &str) -> bool {
+    let Some(status) = payload["status"].as_array().and_then(|s| s.first()) else { return false };
+    let idle = status["playerState"] == "IDLE" && status["idleReason"].is_string();
+    let other = status["media"]["contentId"].as_str().is_some_and(|content| content != url);
+    match (status["mediaSessionId"].as_i64(), ours) {
+        (Some(session), Some(ours)) if session < ours => false,
+        (Some(session), Some(ours)) if session > ours && other => true,
+        (Some(session), Some(ours)) if session == ours => idle,
+        _ => idle && !other,
+    }
+}
+
 /// A stream playing on one Cast device.
 pub struct Session {
+    url: String,
+    /// The number the device gave our stream.
+    media: Option<i64>,
     outgoing: Sender<Outgoing>,
     transport: String,
     session_id: String,
@@ -268,6 +298,8 @@ impl Session {
                 .spawn(move || run_connection(tls, &to_send, &received, &alive, &volume))?;
         }
         let mut session = Self {
+            url: url.to_owned(),
+            media: None,
             outgoing,
             transport: String::new(),
             session_id: String::new(),
@@ -322,11 +354,11 @@ impl Session {
                 },
             }),
         )?;
-        session.wait_for(|kind, payload| match kind {
+        session.media = session.wait_for(|kind, payload| match kind {
             "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" => {
                 Some(Err(Error::Refused(format!("it couldn't load the stream ({kind})"))))
             }
-            "MEDIA_STATUS" => payload["status"].as_array()?.first().map(|_| Ok(())),
+            "MEDIA_STATUS" => load_answer(payload, request, url),
             _ => None,
         })??;
         Ok(session)
@@ -359,10 +391,7 @@ impl Session {
                 "RECEIVER_STATUS" => !payload["status"]["applications"]
                     .as_array()
                     .is_some_and(|apps| apps.iter().any(|a| a["sessionId"].as_str() == Some(self.session_id.as_str()))),
-                "MEDIA_STATUS" => payload["status"]
-                    .as_array()
-                    .and_then(|s| s.first())
-                    .is_some_and(|s| s["playerState"] == "IDLE" && s["idleReason"].is_string()),
+                "MEDIA_STATUS" => has_ended(&payload, self.media, &self.url),
                 _ => false,
             };
             if finished {
@@ -405,5 +434,49 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL: &str = "http://192.168.1.2:9000/ours.wav";
+
+    fn status(request: u32, session: i64, state: &str, reason: Option<&str>, content: Option<&str>) -> Value {
+        let mut status = json!({"mediaSessionId": session, "playerState": state});
+        if let Some(reason) = reason {
+            status["idleReason"] = json!(reason);
+        }
+        if let Some(content) = content {
+            status["media"] = json!({"contentId": content});
+        }
+        json!({"type": "MEDIA_STATUS", "requestId": request, "status": [status]})
+    }
+
+    #[test]
+    fn only_a_status_about_our_stream_answers_the_load() {
+        let before = status(0, 4, "PLAYING", None, Some("http://example.com/song.mp3"));
+        assert!(load_answer(&before, 2, URL).is_none());
+        let interrupted = status(0, 4, "IDLE", Some("INTERRUPTED"), None);
+        assert!(load_answer(&interrupted, 2, URL).is_none());
+        let ours = status(2, 5, "BUFFERING", None, None);
+        assert_eq!(load_answer(&ours, 2, URL).unwrap().unwrap(), Some(5));
+        let told_all = status(0, 5, "BUFFERING", None, Some(URL));
+        assert_eq!(load_answer(&told_all, 2, URL).unwrap().unwrap(), Some(5));
+        let failed = status(2, 5, "IDLE", Some("ERROR"), None);
+        assert!(load_answer(&failed, 2, URL).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_stream_ends_when_it_stops_or_is_replaced() {
+        // What played before ours was interrupted by it, which can be reported late.
+        assert!(!has_ended(&status(0, 4, "IDLE", Some("INTERRUPTED"), None), Some(5), URL));
+        assert!(!has_ended(&status(0, 5, "PLAYING", None, Some(URL)), Some(5), URL));
+        assert!(!has_ended(&status(0, 5, "IDLE", None, Some(URL)), Some(5), URL));
+        assert!(has_ended(&status(0, 5, "IDLE", Some("CANCELLED"), None), Some(5), URL));
+        // Another sender gave it something else.
+        assert!(has_ended(&status(0, 6, "PLAYING", None, Some("http://example.com/song.mp3")), Some(5), URL));
+        assert!(!has_ended(&json!({"status": []}), Some(5), URL));
     }
 }

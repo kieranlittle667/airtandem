@@ -92,6 +92,7 @@ dependencies = [
 name = "airtandem-mdns"
 version = "0.1.5"
 dependencies = [
+ "if-addrs 0.15.0",
  "mdns-sd",
  "tracing",
 ]
