@@ -57,6 +57,10 @@ pub struct Capture {
 /// An owned event handle.
 struct Event(HANDLE);
 
+// SAFETY: events may be signalled and closed from any thread.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+
 impl Event {
     fn new() -> windows_core::Result<Self> {
         // SAFETY: an unnamed auto-reset event, closed in Drop.
@@ -72,9 +76,9 @@ impl Drop for Event {
 }
 
 /// Signals an event when activation finishes. It must be agile, as Windows calls it on a thread
-/// of its own.
+/// of its own, which can be after `process_client` has given up waiting.
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
-struct Activated(isize);
+struct Activated(Arc<Event>);
 
 impl IAgileObject_Impl for Activated_Impl {}
 
@@ -83,8 +87,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
         &self,
         _operation: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows_core::Result<()> {
-        // SAFETY: the event outlives the wait for it in `process_client`.
-        unsafe { SetEvent(HANDLE(self.0 as *mut _)) }
+        // SAFETY: the event is open for as long as this holds it.
+        unsafe { SetEvent(self.0.0) }
     }
 }
 
@@ -110,9 +114,9 @@ fn process_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> windows_core::Result
             pBlobData: (&raw const params).cast_mut().cast(),
         };
     }
-    let done = Event::new()?;
-    let handler: IActivateAudioInterfaceCompletionHandler = Activated(done.0.0 as isize).into();
-    // SAFETY: `params`, `variant` and `done` live until the wait below finishes.
+    let done = Arc::new(Event::new()?);
+    let handler: IActivateAudioInterfaceCompletionHandler = Activated(Arc::clone(&done)).into();
+    // SAFETY: `params` and `variant` live until the wait below finishes.
     unsafe {
         let operation = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -180,23 +184,29 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
         }
     };
     let mut samples: Vec<f32> = Vec::new();
-    while !stop.load(Ordering::Acquire) {
+    'capturing: while !stop.load(Ordering::Acquire) {
+        // A device that has gone may never signal the event, so it's asked after a while anyway.
         // SAFETY: waiting on our own event.
-        if unsafe { WaitForSingleObject(event.0, 200) } != WAIT_OBJECT_0 {
-            continue;
-        }
+        unsafe { WaitForSingleObject(event.0, 200) };
         loop {
             // SAFETY: the buffer from GetBuffer is read for exactly `frames` frames, then released.
             let read = unsafe {
-                let Ok(size) = capture.GetNextPacketSize() else { break };
-                if size == 0 {
-                    break;
-                }
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0;
                 let mut flags = 0;
-                if capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
-                    break;
+                let next = capture.GetNextPacketSize().and_then(|size| {
+                    if size > 0 {
+                        capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    }
+                    Ok(size)
+                });
+                match next {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(error = %describe(&error), "the source stopped giving audio");
+                        break 'capturing;
+                    }
                 }
                 let count = frames as usize * CHANNELS;
                 samples.clear();
@@ -209,7 +219,8 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
             };
             hub.push(&samples);
             if !read {
-                break;
+                tracing::warn!("the source stopped giving audio");
+                break 'capturing;
             }
         }
     }
@@ -235,6 +246,11 @@ impl Capture {
             }
             Err(_) => Err("the capture stopped unexpectedly".into()),
         }
+    }
+
+    /// Whether it's still capturing. It ends by itself if the device is unplugged or turned off.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 }
 

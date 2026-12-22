@@ -61,7 +61,7 @@ Press **Ctrl+L** and use the arrow keys to choose a source. The selection takes 
 
 AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**.
 
-If a refresh can't find your selected app or input, AirTandem pauses streaming and keeps your selection. With a speaker on, you'll hear “Source unavailable. Streaming paused.” Restore the input or start playback in the app and press **F5** to resume on the same speakers.
+If a refresh can't find your selected app or input, AirTandem pauses streaming and keeps your selection. With a speaker on, you'll hear “Source unavailable. Streaming paused.” Restore the input or start playback in the app and press **F5** to resume on the same speakers. If the source stops by itself, for example because a microphone was unplugged, you'll hear “The source stopped. Streaming paused.” F5 tries it again.
 
 To choose a different source, press **Ctrl+L**. Each arrow key changes the source immediately. Press **Ctrl+Shift+T** to turn off all speakers before browsing if you want to avoid sharing other sounds.
 
@@ -74,6 +74,8 @@ Network speakers take a moment to connect. Their row says "connecting" until the
 If another player takes over a network speaker or you stop playback in its own app, AirTandem usually announces the change within a few seconds and marks the speaker as off.
 
 AirPlay speakers don't always say when this happens. AirTandem turns one off when it closes the connection or stops checking AirTandem's clock for 10 seconds.
+
+If you unplug or turn off a sound device on this computer, AirTandem marks it as off too.
 
 Press F5 to search for speakers again, for example after turning a speaker on at the wall. Speakers that are on stay in the list.
 

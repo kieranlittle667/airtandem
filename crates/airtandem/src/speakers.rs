@@ -140,7 +140,7 @@ pub enum Link {
     Upnp(Box<NetworkLink>),
     AirPlay(Box<airtandem_airplay::Session>),
     Cast(Box<CastLink>),
-    Local { _output: LocalOutput, gain: Gain },
+    Local { output: LocalOutput, gain: Gain },
 }
 
 impl Link {
@@ -383,5 +383,5 @@ pub fn connect(
 pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay_ms: u32) -> Result<Link, String> {
     let gain = Gain::new(f32::from(volume) / 100.0);
     let output = LocalOutput::start(Some(device.id.clone()), hub.tap(delay_ms), gain.clone(), delay_ms)?;
-    Ok(Link::Local { _output: output, gain })
+    Ok(Link::Local { output, gain })
 }

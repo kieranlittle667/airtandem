@@ -104,18 +104,23 @@ fn run(
     let mut samples = vec![0.0f32; size as usize * CHANNELS];
     while !stop.load(Ordering::Acquire) {
         // SAFETY: waiting on our own event.
-        if unsafe { WaitForSingleObject(event.0, 200) } != WAIT_OBJECT_0 {
-            continue;
-        }
+        let asked = unsafe { WaitForSingleObject(event.0, 200) } == WAIT_OBJECT_0;
         // The device's clock and the source's drift apart a little; never let the gap build up.
         if tap.queued_ms() > delay_ms + 400 {
             tap.trim_to(delay_ms + 100);
         }
         // SAFETY: writes exactly the frames GetBuffer gave room for, then releases them.
         let written = unsafe {
-            let Ok(padding) = client.GetCurrentPadding() else { break };
+            // A device that has gone may never signal the event again, but this fails.
+            let padding = match client.GetCurrentPadding() {
+                Ok(padding) => padding,
+                Err(error) => {
+                    tracing::warn!(error = %describe(&error), "a local device stopped taking audio");
+                    break;
+                }
+            };
             let frames = size.saturating_sub(padding);
-            if frames == 0 {
+            if !asked || frames == 0 {
                 continue;
             }
             let wanted = frames as usize * CHANNELS;
@@ -161,6 +166,11 @@ impl LocalOutput {
             }
             Err(_) => Err("the device stopped unexpectedly".into()),
         }
+    }
+
+    /// Whether it's still playing. It ends by itself if the device is unplugged or turned off.
+    pub fn is_playing(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 }
 
