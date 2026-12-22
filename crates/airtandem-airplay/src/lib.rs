@@ -409,6 +409,9 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
+/// The largest event a receiver may send. Nothing is done with them, so this is plenty.
+const MAX_EVENT: usize = 1024 * 1024;
+
 /// The connection an AirPlay 2 receiver sends events over. It only needs polite answers.
 struct EventChannel {
     stop: Arc<AtomicBool>,
@@ -474,6 +477,9 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
         while let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&received[..end]).into_owned();
             let length: usize = header_value(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            if length > MAX_EVENT {
+                return;
+            }
             if received.len() < end + 4 + length {
                 break;
             }

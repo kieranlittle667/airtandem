@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     net::{SocketAddr, UdpSocket},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -35,9 +35,13 @@ static TIMING_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// Seconds between 1900, where NTP counts from, and 1970.
 const NTP_EPOCH_OFFSET: u64 = 0x83AA_7E80;
 
-/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below.
+/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below. The system
+/// clock is only read once, so correcting it doesn't put the speakers and the audio out of step.
 pub fn ntp_now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    static FIRST: OnceLock<(Instant, Duration)> = OnceLock::new();
+    let (read, time) =
+        FIRST.get_or_init(|| (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()));
+    let now = *time + read.elapsed();
     let fraction = (u64::from(now.subsec_micros()) << 32) / 1_000_000;
     ((now.as_secs() + NTP_EPOCH_OFFSET) << 32) | fraction
 }
@@ -315,6 +319,14 @@ fn trim_backlog(tap: &mut Tap) -> bool {
     false
 }
 
+/// Frames to leave out when more are owed than the speaker's buffer holds, such as after the
+/// computer has been asleep. They're all too late to play, so sending them would only flood it.
+fn frames_to_skip(due: u64, sent: u64) -> u64 {
+    let packet = u64::from(FRAMES_PER_PACKET);
+    let owed = due.saturating_sub(sent);
+    if owed > u64::from(LATENCY) { owed / packet * packet } else { 0 }
+}
+
 fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Option<AudioCipher>) {
     let samples_per_packet = FRAMES_PER_PACKET as usize * 2;
     let mut samples = vec![0.0f32; samples_per_packet];
@@ -334,6 +346,12 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
             (trims, longest) = (0, Duration::ZERO);
         }
         let due = began.elapsed().as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000;
+        let skipped = frames_to_skip(due, frames_sent);
+        if skipped > 0 {
+            tracing::debug!(skipped, "too far behind to catch up");
+            frames_sent += skipped;
+            *shared.head.lock().unwrap_or_else(PoisonError::into_inner) += skipped;
+        }
         if frames_sent + u64::from(FRAMES_PER_PACKET) > due {
             thread::sleep(Duration::from_millis(2));
             continue;
@@ -442,6 +460,16 @@ mod tests {
             assert!(trim_backlog(&mut tap));
             assert_eq!(tap.queued_ms(), u64::from(delay) + 150);
         }
+    }
+
+    #[test]
+    fn a_long_gap_is_skipped_and_a_short_one_caught_up() {
+        assert_eq!(frames_to_skip(44_100, 0), 0);
+        let hour = 3600 * u64::from(SAMPLE_RATE);
+        let skipped = frames_to_skip(hour, 0);
+        assert!(hour - skipped < u64::from(FRAMES_PER_PACKET));
+        assert_eq!(skipped % u64::from(FRAMES_PER_PACKET), 0);
+        assert_eq!(frames_to_skip(10, 20), 0);
     }
 
     #[test]

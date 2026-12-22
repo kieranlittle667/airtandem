@@ -799,7 +799,8 @@ impl App {
             result
         };
         self.show_sources(chosen);
-        if changed {
+        // Also tries again if the last capture failed or ended.
+        if changed || self.state.borrow().capture.is_none() {
             self.restart_capture();
         }
     }
@@ -875,6 +876,17 @@ impl App {
                 self.alert(&format!("Couldn't capture {label}: {error}"));
                 false
             }
+        }
+    }
+
+    /// Notices a source that stopped giving audio, such as an input that was unplugged.
+    fn check_capture(&self) {
+        let ended = {
+            let mut state = self.state.borrow_mut();
+            state.capture.take_if(|capture| !capture.is_running())
+        };
+        if ended.is_some() {
+            self.say("The source stopped. Streaming paused. Press F5 to try again or Ctrl+L to choose a source.");
         }
     }
 
@@ -1281,6 +1293,7 @@ impl App {
     }
 
     fn tick(&self) {
+        self.check_capture();
         self.send_volumes();
         {
             let state = self.state.borrow();
@@ -1353,6 +1366,7 @@ impl App {
                     }
                     Power::On(Link::AirPlay(session)) if !session.is_playing() => gone.push(speaker.id.clone()),
                     Power::On(Link::Cast(link)) if !link.session.is_playing() => gone.push(speaker.id.clone()),
+                    Power::On(Link::Local { output, .. }) if !output.is_playing() => gone.push(speaker.id.clone()),
                     _ => {}
                 }
             }

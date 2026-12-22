@@ -17,6 +17,8 @@ use crate::{
 
 /// The most audio a tap holds before its oldest is dropped.
 const MAX_QUEUED_MS: u64 = 2_000;
+/// A longer wait than this between pushes means the source paused, not that it was a little late.
+const PAUSE: Duration = Duration::from_millis(100);
 
 fn samples_for_ms(ms: u64) -> usize {
     (SAMPLE_RATE as u64 * ms / 1000) as usize * CHANNELS
@@ -24,9 +26,12 @@ fn samples_for_ms(ms: u64) -> usize {
 
 struct Queue {
     samples: VecDeque<f32>,
+    /// How much of the queue holds the speaker back.
+    delay: usize,
     /// The longest this tap may hold, including its delay.
     limit: usize,
     closed: bool,
+    pushed: Instant,
 }
 
 struct Shared {
@@ -72,6 +77,12 @@ impl Hub {
                 return false;
             };
             let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            // The speaker plays on through its delay while the source is paused, so put it back.
+            if queue.pushed.elapsed() > PAUSE && queue.samples.len() < queue.delay {
+                let delay = queue.delay;
+                queue.samples.resize(delay, 0.0);
+            }
+            queue.pushed = Instant::now();
             queue.samples.extend(samples);
             let excess = queue.samples.len().saturating_sub(queue.limit);
             // Whole frames only, so left and right never swap.
@@ -89,8 +100,10 @@ impl Hub {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 samples: std::iter::repeat_n(0.0, delay).collect(),
+                delay,
                 limit: delay + samples_for_ms(MAX_QUEUED_MS),
                 closed: false,
+                pushed: Instant::now(),
             }),
             ready: Condvar::new(),
         });
@@ -148,6 +161,9 @@ impl Tap {
 
     /// Fills `out` in step with the clock, for speakers that read as fast as they're allowed.
     ///
+    /// These speakers fill a buffer before they start, so the delay stays in the queue rather than
+    /// being handed over at once, which would only fill that buffer sooner.
+    ///
     /// Waits for audio, but when the source has gone quiet and sent nothing (some apps stop
     /// sending when they pause), hands out silence instead, so the speaker doesn't decide the
     /// stream has ended. Returns `None` once the tap is closed.
@@ -158,7 +174,7 @@ impl Tap {
             if queue.closed {
                 return None;
             }
-            let available = queue.samples.len().min(out.len()) / CHANNELS * CHANNELS;
+            let available = queue.samples.len().saturating_sub(queue.delay).min(out.len()) / CHANNELS * CHANNELS;
             if available > 0 {
                 for (slot, sample) in out.iter_mut().zip(queue.samples.drain(..available)) {
                     *slot = sample;
@@ -172,7 +188,12 @@ impl Tap {
             if due > self.delivered {
                 let silence = ((due - self.delivered) as usize).min(out.len()) / CHANNELS * CHANNELS;
                 if silence > 0 {
-                    out[..silence].fill(0.0);
+                    // Anything still in the delay goes out first.
+                    let length = queue.samples.len() + silence;
+                    queue.samples.resize(length, 0.0);
+                    for (slot, sample) in out.iter_mut().zip(queue.samples.drain(..silence)) {
+                        *slot = sample;
+                    }
                     self.delivered += silence as u64;
                     return Some(silence);
                 }
@@ -188,18 +209,20 @@ impl Tap {
 
     /// Ends any paced reading, now and later, from another thread.
     pub fn closer(&self) -> TapCloser {
-        TapCloser(Arc::clone(&self.shared))
+        TapCloser(Arc::downgrade(&self.shared))
     }
 }
 
-/// Closes a tap from another thread.
+/// Closes a tap from another thread. Holding one doesn't keep the tap in use.
 #[derive(Clone)]
-pub struct TapCloser(Arc<Shared>);
+pub struct TapCloser(Weak<Shared>);
 
 impl TapCloser {
     pub fn close(&self) {
-        self.0.queue.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
-        self.0.ready.notify_all();
+        if let Some(shared) = self.0.upgrade() {
+            shared.queue.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+            shared.ready.notify_all();
+        }
     }
 }
 
@@ -228,13 +251,51 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_in_the_source_leaves_the_delay_as_it_was() {
+        let hub = Hub::new();
+        let mut tap = hub.tap(200);
+        let mut out = vec![1.0; samples_for_ms(300)];
+        // The speaker plays through its delay while nothing arrives.
+        tap.take(&mut out);
+        assert_eq!(tap.queued_ms(), 0);
+        std::thread::sleep(PAUSE * 2);
+        hub.push(&vec![0.5; samples_for_ms(10)]);
+        assert_eq!(tap.queued_ms(), 210);
+        let got = tap.take(&mut out);
+        let silent = out[..got].iter().take_while(|s| **s == 0.0).count();
+        assert_eq!(silent, samples_for_ms(200));
+    }
+
+    #[test]
+    fn paced_reading_keeps_the_delay_back() {
+        let hub = Hub::new();
+        let mut tap = hub.tap(1000);
+        let mut out = vec![1.0; samples_for_ms(100)];
+        hub.push(&vec![0.5; samples_for_ms(50)]);
+        // Only as much as the source has sent, not the second of silence as well.
+        assert_eq!(tap.read_paced(&mut out), Some(samples_for_ms(50)));
+        assert_eq!(tap.queued_ms(), 1000);
+        // With the source quiet, time passes at the usual rate and the delay stays.
+        let started = Instant::now();
+        let mut got = 0;
+        while got < samples_for_ms(100) {
+            got += tap.read_paced(&mut out).unwrap();
+        }
+        assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+        assert_eq!(tap.queued_ms(), 1000);
+    }
+
+    #[test]
     fn a_dropped_tap_is_forgotten() {
         let hub = Hub::new();
         let tap = hub.tap(0);
+        // Whoever may close a tap keeps this long after the speaker has gone.
+        let closer = tap.closer();
         assert_eq!(hub.taps(), 1);
         drop(tap);
         hub.push(&[0.0, 0.0]);
         assert_eq!(hub.taps(), 0);
+        closer.close();
     }
 
     #[test]

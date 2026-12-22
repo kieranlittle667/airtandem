@@ -19,7 +19,7 @@ use windows::{
     core::BOOL,
 };
 
-use super::Com;
+use super::{Com, sessions::process_name};
 
 /// The most cover art we pass on. Bigger images are left out.
 const MAX_ARTWORK: u32 = 2 * 1024 * 1024;
@@ -152,6 +152,10 @@ pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
     let _com = Com::init();
     let key = app.map(str::to_lowercase);
     if let Some(session) = find_session(key.as_deref()) {
+        let playing = session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).map(|s| s == Status::Playing);
+        if already_done(command, playing.ok()) {
+            return true;
+        }
         let operation = match command {
             MediaCommand::PlayPause => session.TryTogglePlayPauseAsync(),
             MediaCommand::Play => session.TryPlayAsync(),
@@ -165,6 +169,12 @@ pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
         }
     }
     press_media_key(command)
+}
+
+/// Whether the app is already doing as it's asked. An app may turn the request down then, and the
+/// media key sent instead would do the opposite, as it plays and pauses in turn.
+fn already_done(command: MediaCommand, playing: Option<bool>) -> bool {
+    matches!((command, playing), (MediaCommand::Play, Some(true)) | (MediaCommand::Pause, Some(false)))
 }
 
 fn press_media_key(command: MediaCommand) -> bool {
@@ -264,11 +274,6 @@ pub fn from_title(app: &str, title: &str) -> Option<NowPlaying> {
     (!found.title.is_empty()).then_some(found)
 }
 
-/// What a running iTunes is playing, through its COM interface.
-fn from_itunes() -> Option<NowPlaying> {
-    itunes::current_track()
-}
-
 /// What an app is playing. `app` is its program name without `.exe`, `pid` its process. Always
 /// returns something: at worst the app's name.
 pub fn now_playing(app: &str, pid: u32, with_artwork: bool) -> NowPlaying {
@@ -277,8 +282,10 @@ pub fn now_playing(app: &str, pid: u32, with_artwork: bool) -> NowPlaying {
     if let Some(found) = from_sessions(Some(&key), with_artwork) {
         return found;
     }
+    // Asking an iTunes that has been closed would start it again.
     if key == "itunes"
-        && let Some(found) = from_itunes()
+        && process_name(pid).is_some_and(|name| name.eq_ignore_ascii_case(app))
+        && let Some(found) = itunes::current_track()
     {
         return found;
     }
@@ -341,8 +348,7 @@ mod itunes {
     }
 
     pub fn current_track() -> Option<NowPlaying> {
-        // SAFETY: COM is initialised by the caller; iTunes is only asked if it's the source, so
-        // it is already running and isn't started by this.
+        // SAFETY: COM is initialised by the caller, which has checked iTunes is running.
         unsafe {
             let class = CLSIDFromProgID(w!("iTunes.Application")).ok()?;
             let app: IDispatch = CoCreateInstance(&class, None, CLSCTX_LOCAL_SERVER).ok()?;
@@ -389,6 +395,15 @@ mod tests {
         assert_eq!(read("chrome", "Lullaby - YouTube - Google Chrome"), pair("", "Lullaby - YouTube"));
         assert_eq!(read("firefox", "Radio 3 — Mozilla Firefox"), pair("", "Radio 3"));
         assert_eq!(read("notepad", "Untitled - Notepad"), None);
+    }
+
+    #[test]
+    fn play_and_pause_do_nothing_when_already_done() {
+        assert!(already_done(MediaCommand::Play, Some(true)));
+        assert!(already_done(MediaCommand::Pause, Some(false)));
+        assert!(!already_done(MediaCommand::Pause, Some(true)));
+        assert!(!already_done(MediaCommand::PlayPause, Some(true)));
+        assert!(!already_done(MediaCommand::Play, None));
     }
 
     #[test]
