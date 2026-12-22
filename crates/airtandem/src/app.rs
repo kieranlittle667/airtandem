@@ -702,7 +702,11 @@ impl App {
         } else if report {
             self.say("Receiving off.");
         }
-        self.state.borrow_mut().settings.receiver_on = started;
+        // A failure when AirTandem starts, perhaps before the network is ready, doesn't turn it off
+        // for good.
+        if report {
+            self.state.borrow_mut().settings.receiver_on = started;
+        }
         if let Some(bar) = self.frame.get_menu_bar() {
             bar.check_item(ID_RECEIVE, started);
         }
@@ -947,15 +951,16 @@ impl App {
     // Speakers.
 
     pub fn search(&self) {
-        {
+        let own = {
             let mut state = self.state.borrow_mut();
             if state.searching {
                 return;
             }
             state.searching = true;
-        }
+            state.settings.receiver_id.clone()
+        };
         self.frame.set_status_text("Searching for speakers", 0);
-        let started = thread::Builder::new().name("search".into()).spawn(|| {
+        let started = thread::Builder::new().name("search".into()).spawn(move || {
             // This computer's devices are listed at once; network speakers can take a while.
             let local = audio::devices(Direction::Output).unwrap_or_default();
             post_to_ui(move || with_app(|app| app.found(None, local)));
@@ -967,6 +972,7 @@ impl App {
                 upnp.join().unwrap_or_default(),
                 airplay.join().unwrap_or_default(),
                 cast.join().unwrap_or_default(),
+                &own,
             );
             post_to_ui(move || with_app(|app| app.found(Some(network), Vec::new())));
         });
@@ -996,9 +1002,6 @@ impl App {
                     kept.push(speaker);
                 }
             }
-            // This computer's own receiver isn't somewhere to send to.
-            let own = state.settings.receiver_id.clone();
-            kept.retain(|s| own.is_empty() || s.id != own);
             kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             state.speakers = kept;
             if finished {

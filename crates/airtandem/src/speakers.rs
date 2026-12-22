@@ -157,9 +157,10 @@ impl Speaker {
 }
 
 /// Builds the list of network speakers from what each search found. A speaker that offers both
-/// AirPlay and UPnP is listed once, as AirPlay, with UPnP to fall back on.
-pub fn merge(renderers: Vec<Renderer>, airplay: Vec<AirPlayDevice>, cast: Vec<CastDevice>) -> Vec<Kind> {
-    let mut renderers: Vec<Option<Renderer>> = renderers.into_iter().map(Some).collect();
+/// AirPlay and UPnP is listed once, as AirPlay, with UPnP to fall back on. `own` is the identity
+/// of this computer's own receiver, which isn't somewhere to send to.
+pub fn merge(renderers: Vec<Renderer>, airplay: Vec<AirPlayDevice>, cast: Vec<CastDevice>, own: &str) -> Vec<Kind> {
+    let mut renderers: Vec<Option<Renderer>> = renderers.into_iter().filter(|r| r.id != own).map(Some).collect();
     let mut kinds = Vec::new();
     for device in airplay {
         let fallback = renderers
@@ -422,4 +423,21 @@ pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay_ms: u32) -> R
     let gain = Gain::new(f32::from(volume) / 100.0);
     let output = LocalOutput::start(Some(device.id.clone()), hub.tap(delay_ms), gain.clone(), delay_ms)?;
     Ok(Link::Local { output, gain })
+}
+
+#[cfg(test)]
+mod tests {
+    use airtandem_upnp::Receiver;
+
+    use super::*;
+
+    #[test]
+    fn this_computers_own_receiver_is_left_out() {
+        let own = format!("uuid:own-{}", std::process::id());
+        let receiver = Receiver::start("Own receiver", &own, 0, Arc::new(|_| {})).unwrap();
+        let location = format!("http://127.0.0.1:{}/description.xml", receiver.port());
+        let renderer = Renderer::from_location(&location.parse().unwrap()).unwrap();
+        assert!(merge(vec![renderer.clone()], Vec::new(), Vec::new(), &own).is_empty());
+        assert_eq!(merge(vec![renderer], Vec::new(), Vec::new(), "").len(), 1);
+    }
 }
