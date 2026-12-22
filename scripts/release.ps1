@@ -1,6 +1,8 @@
 # Builds the release zip and signs it for the updater.
 # Run from anywhere: pwsh scripts/release.ps1
+# With -PackageOnly it stops before signing, which is how the Release workflow uses it.
 # The signing key is read from $env:AIRTANDEM_MINISIGN_KEY, or ~/.minisign/airtandem.key.
+param([switch]$PackageOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -20,6 +22,10 @@ Copy-Item LICENSE, README.md $stage
 $zip = Join-Path $out 'AirTandem-windows-x64.zip'
 Remove-Item $zip, "$zip.minisig", "$zip.minisig2" -Force -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+if ($PackageOnly) {
+    Write-Host "Packaged v${version}, not signed: $zip"
+    return
+}
 
 $key = if ($env:AIRTANDEM_MINISIGN_KEY) { $env:AIRTANDEM_MINISIGN_KEY } else { Join-Path $HOME '.minisign\airtandem.key' }
 if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) { throw 'minisign is missing. Install it with: winget install jedisct1.minisign' }
