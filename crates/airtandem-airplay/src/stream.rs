@@ -143,7 +143,7 @@ struct Shared {
     sequence: AtomicU16,
     ssrc: u32,
     backlog: Mutex<HashMap<u16, Vec<u8>>>,
-    /// Set when the receiver stops asking the time, which it does while it plays.
+    /// When the receiver last sent anything, such as asking the time, which it does while it plays.
     last_heard: Arc<Mutex<Instant>>,
     packets_sent: AtomicU32,
 }
@@ -376,7 +376,6 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         header[2..4].copy_from_slice(&sequence.to_be_bytes());
         header[4..8].copy_from_slice(&rtp_time.to_be_bytes());
         header[8..12].copy_from_slice(&shared.ssrc.to_be_bytes());
-        // 16-bit samples, big-endian, as L16 is defined.
         // Uncompressed ALAC, which every receiver plays. Some that say they take PCM play nothing.
         let mut payload = alac_frame(&samples.iter().map(|s| to_i16(*s)).collect::<Vec<_>>());
         if let Some(cipher) = &mut cipher {

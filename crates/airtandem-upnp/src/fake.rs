@@ -1,5 +1,5 @@
 //! A pretend player on this computer, for tests. It answers the commands a real one does, and
-//! fetches whatever address it is given, so the whole path from a server to a speaker is tried.
+//! fetches whatever address it is given, so the whole path from the relay to a speaker is tried.
 //! Time passes on its own: a song "lasts" for `play_ms`, whatever the audio holds.
 
 use std::{
@@ -40,10 +40,6 @@ struct State {
     started: Option<Instant>,
     base_ms: u64,
     volume: u8,
-    /// How many more times to take `Play` and do nothing, as a player waking up does.
-    asleep: u32,
-    /// Fetches songs but never starts them.
-    cannot_play: bool,
     /// Every command received, such as `Play` or `Seek 0:00:30`.
     calls: Vec<String>,
     /// What was fetched: the address and how many bytes came.
@@ -134,38 +130,6 @@ impl Fake {
     pub fn volume(&self) -> u8 {
         lock(&self.state).volume
     }
-
-    /// As if in standby: the next `plays` times it is told to play, nothing happens.
-    pub fn sleep_through(&self, plays: u32) {
-        lock(&self.state).asleep = plays;
-    }
-
-    /// As if given a format it can't play.
-    pub fn refuse_audio(&self) {
-        lock(&self.state).cannot_play = true;
-    }
-
-    /// As if someone pressed pause on the player.
-    pub fn pause_by_hand(&self) {
-        let mut state = lock(&self.state);
-        state.base_ms = state.position();
-        state.state = "PAUSED_PLAYBACK";
-    }
-
-    /// As if someone pressed play on the player.
-    pub fn play_by_hand(&self) {
-        let mut state = lock(&self.state);
-        state.state = "PLAYING";
-        state.started = Some(Instant::now());
-    }
-
-    /// As if someone pressed stop on the player.
-    pub fn stop_by_hand(&self) {
-        let mut state = lock(&self.state);
-        state.state = "STOPPED";
-        state.base_ms = 0;
-        state.started = None;
-    }
 }
 
 fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
@@ -245,16 +209,12 @@ fn handle(mut stream: TcpStream, shared: &Arc<Mutex<State>>, port: u16) -> std::
         }
         "Play" => {
             state.calls.push("Play".into());
-            if state.asleep > 0 {
-                state.asleep -= 1;
-            } else if state.state != "PLAYING" {
+            if state.state != "PLAYING" {
                 if state.state == "STOPPED" {
                     fetch(state.uri.clone(), shared);
                 }
-                if !state.cannot_play {
-                    state.state = "PLAYING";
-                    state.started = Some(Instant::now());
-                }
+                state.state = "PLAYING";
+                state.started = Some(Instant::now());
             }
         }
         "Pause" => {

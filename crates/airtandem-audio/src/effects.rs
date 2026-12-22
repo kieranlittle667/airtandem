@@ -72,10 +72,6 @@ pub struct Effects {
 }
 
 impl Effects {
-    pub fn adjustments(&self) -> Adjustments {
-        self.adjustments
-    }
-
     pub fn set(&mut self, adjustments: Adjustments) {
         if adjustments == self.adjustments {
             return;
