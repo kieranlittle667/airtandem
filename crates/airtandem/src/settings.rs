@@ -74,10 +74,16 @@ impl Settings {
     /// The saved settings, or the defaults if there are none or they can't be read.
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(FILE);
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Self::default();
+        let text = match fs::read(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "the settings couldn't be opened, so the defaults are used");
+                }
+                return Self::default();
+            }
         };
-        serde_json::from_str(&text).unwrap_or_else(|error| {
+        serde_json::from_slice(&text).unwrap_or_else(|error| {
             tracing::warn!(%error, "the settings couldn't be read, so the defaults are used");
             // Kept, so a damaged file isn't simply lost.
             let _ = fs::rename(&path, dir.join("settings.damaged.json"));
@@ -120,6 +126,11 @@ mod tests {
         fs::write(dir.join(FILE), "not json").unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         assert!(dir.join("settings.damaged.json").exists());
+        // A damaged file may not even be text.
+        fs::write(dir.join(FILE), b"{\"source\": \"\xff\xfe\"}").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        assert!(!dir.join(FILE).exists());
+        assert!(fs::read(dir.join("settings.damaged.json")).unwrap().contains(&0xff));
         fs::remove_dir_all(&dir).unwrap();
     }
 

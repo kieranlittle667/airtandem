@@ -5,6 +5,7 @@
 use std::{
     net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use airtandem_airplay::AirPlayDevice;
@@ -52,9 +53,13 @@ impl Kind {
 
 pub enum State {
     Off,
-    Connecting,
+    /// Which attempt this is, so the result of one that was given up isn't taken for it.
+    Connecting(u32),
     On(Link),
 }
+
+/// How long after a volume is set here the speaker may still report the old one.
+const VOLUME_SETTLES: Duration = Duration::from_secs(3);
 
 pub struct Speaker {
     /// Stays the same between runs, so settings can be kept for it.
@@ -68,6 +73,8 @@ pub struct Speaker {
     pub pending_volume: Option<u8>,
     /// Whether a volume is on its way to the speaker now.
     pub sending_volume: bool,
+    /// When its volume was last set here.
+    pub volume_set: Option<Instant>,
 }
 
 impl Speaker {
@@ -78,11 +85,42 @@ impl Speaker {
             Kind::Cast(device) => (format!("cast:{}", device.id), device.name.clone()),
             Kind::Local(device) => (format!("local:{}", device.id), device.name.clone()),
         };
-        Self { id, name, kind, state: State::Off, volume: None, pending_volume: None, sending_volume: false }
+        Self {
+            id,
+            name,
+            kind,
+            state: State::Off,
+            volume: None,
+            pending_volume: None,
+            sending_volume: false,
+            volume_set: None,
+        }
+    }
+
+    /// Takes in the speaker's own volume, asked for at `asked`, in case it was changed somewhere
+    /// else. One set here since then, or just before, is newer. Returns whether it changed.
+    pub fn volume_reported(&mut self, volume: u8, asked: Instant) -> bool {
+        let newer = self.pending_volume.is_some()
+            || self.sending_volume
+            || self.volume_set.is_some_and(|set| set + VOLUME_SETTLES > asked);
+        if newer || self.volume == Some(volume) {
+            return false;
+        }
+        self.volume = Some(volume);
+        true
     }
 
     pub fn is_on(&self) -> bool {
         !matches!(self.state, State::Off)
+    }
+
+    /// Whether what's playing includes cover art worth reading for this speaker.
+    pub fn shows_artwork(&self) -> bool {
+        match self.state {
+            State::Off => false,
+            State::Connecting(_) => matches!(self.kind, Kind::AirPlay { .. }),
+            State::On(ref link) => matches!(link, Link::AirPlay(_)),
+        }
     }
 
     /// Whether this is an AirPlay speaker playing over AirPlay, or ready to.
@@ -111,7 +149,7 @@ impl Speaker {
         };
         match (&self.state, self.shown_volume(saved)) {
             (State::Off, _) => format!("{}, {place}, off", self.name),
-            (State::Connecting, _) => format!("{}, {place}, connecting", self.name),
+            (State::Connecting(_), _) => format!("{}, {place}, connecting", self.name),
             (State::On(_), Some(volume)) => format!("{}, {place}, on, volume {volume}", self.name),
             (State::On(_), None) => format!("{}, {place}, on", self.name),
         }
