@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use airtandem_airplay::remote::{Remote, RemoteCommand};
@@ -101,6 +101,8 @@ pub struct State {
     capture: Option<Capture>,
     sources: Vec<SourceEntry>,
     speakers: Vec<Speaker>,
+    /// How many times a network speaker has been turned on, to tell the attempts apart.
+    attempts: u32,
     searching: bool,
     ticks: u32,
     /// What the source is playing, as last read.
@@ -258,6 +260,7 @@ impl App {
                 capture: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
+                attempts: 0,
                 searching: false,
                 ticks: 0,
                 track: NowPlaying::default(),
@@ -398,8 +401,38 @@ impl App {
         if self.frame.is_iconized() {
             self.frame.iconize(false);
         }
+        // With a dialog open, the window can't be used until it's answered.
+        if self.dialog_open() {
+            self.raise_dialog();
+            return;
+        }
         self.frame.raise();
         self.list.set_focus();
+    }
+
+    /// Whether a dialog is waiting for an answer, which stops the window being used or closed.
+    fn dialog_open(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::IsWindowEnabled};
+            // SAFETY: only asks about our own window.
+            !unsafe { IsWindowEnabled(HWND(self.frame.get_handle())) }.as_bool()
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Brings the open dialog to the front.
+    fn raise_dialog(&self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{GetLastActivePopup, SetForegroundWindow},
+            };
+            // SAFETY: only our own window and its dialogs are used.
+            let _ = unsafe { SetForegroundWindow(GetLastActivePopup(HWND(self.frame.get_handle()))) };
+        }
     }
 
     fn hide_window(&self) {
@@ -506,9 +539,18 @@ impl App {
             let id = event.get_id();
             with_app(|app| app.command(id));
         });
-        self.frame.on_close(|event| {
-            with_app(|app| app.closing());
-            event.skip(true);
+        self.frame.bind_internal(EventType::CLOSE_WINDOW, |event| {
+            with_app(|app| {
+                // The window can't go while a dialog is open, so nothing may be stopped yet either.
+                // An update closes it regardless.
+                if event.can_veto() && app.dialog_open() {
+                    event.veto();
+                    app.show_window();
+                } else {
+                    app.closing();
+                }
+            });
+            event.skip(!event.is_vetoed());
         });
         self.source.on_selection_changed(|_| with_app(|app| app.source_chosen()));
         self.list.on_selection_changed(|_| with_app(|app| app.show_selected()));
@@ -545,6 +587,7 @@ impl App {
     }
 
     fn command(&self, id: i32) {
+        self.keep_typed_delay();
         match id {
             ID_EXIT => {
                 self.frame.close(false);
@@ -580,6 +623,9 @@ impl App {
                 let on = {
                     let mut state = self.state.borrow_mut();
                     state.settings.reconnect_off = !state.settings.reconnect_off;
+                    if state.settings.reconnect_off {
+                        state.reconnect.clear();
+                    }
                     !state.settings.reconnect_off
                 };
                 if let Some(bar) = self.frame.get_menu_bar() {
@@ -1059,15 +1105,25 @@ impl App {
     /// Shows the selected speaker's volume and delay.
     fn show_selected(&self) {
         let Some(index) = self.selected() else { return };
+        self.show_volume(index);
+        let state = self.state.borrow();
+        let saved = state.settings.speaker(&state.speakers[index].id);
+        self.delay.set_value(i32::try_from(saved.delay_ms).unwrap_or(0));
+    }
+
+    /// Shows a speaker's volume, if it's the selected one. The delay is left alone, as someone may
+    /// be typing one.
+    fn show_volume(&self, index: usize) {
+        if self.selected() != Some(index) {
+            return;
+        }
         let state = self.state.borrow();
         let speaker = &state.speakers[index];
-        let saved = state.settings.speaker(&speaker.id);
-        let volume = speaker.shown_volume(&saved);
+        let volume = speaker.shown_volume(&state.settings.speaker(&speaker.id));
         // An AirPlay speaker's volume can be set before it's known. The slider starts low, and
         // nothing is sent until it's moved.
         self.volume.enable(volume.is_some() || speaker.uses_airplay());
         self.volume.set_value(i32::from(volume.unwrap_or(UNKNOWN_AIRPLAY_VOLUME)));
-        self.delay.set_value(i32::try_from(saved.delay_ms).unwrap_or(0));
     }
 
     fn toggle_selected(&self) {
@@ -1105,7 +1161,13 @@ impl App {
                 }
             },
             kind => {
-                self.state.borrow_mut().speakers[index].state = Power::Connecting;
+                let attempt = {
+                    let mut state = self.state.borrow_mut();
+                    state.attempts = state.attempts.wrapping_add(1);
+                    let attempt = state.attempts;
+                    state.speakers[index].state = Power::Connecting(attempt);
+                    attempt
+                };
                 self.refresh_row(index);
                 self.say(&format!("Connecting to {name}."));
                 let (password, known) = {
@@ -1115,9 +1177,12 @@ impl App {
                 let source = self.track_source();
                 let started = thread::Builder::new().name("connect".into()).spawn(move || {
                     // What's playing goes to the speaker as it starts, so read it if it isn't known.
-                    let track = if known == NowPlaying::default() { source.read(true) } else { known };
+                    // Cover art is only read while an AirPlay speaker is on, so it may be missing.
+                    let artwork = matches!(kind, Kind::AirPlay { .. });
+                    let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
+                    let track = if known_enough { known } else { source.read(true) };
                     let result = speakers::connect(kind, hub, saved, password, &track);
-                    post_to_ui(move || with_app(|app| app.connected(&id, result)));
+                    post_to_ui(move || with_app(|app| app.connected(&id, attempt, result, &track)));
                 });
                 if started.is_err() {
                     self.state.borrow_mut().speakers[index].state = Power::Off;
@@ -1127,37 +1192,41 @@ impl App {
         }
     }
 
-    fn connected(&self, id: &str, result: Result<(Link, Option<u8>), ConnectError>) {
-        let Some(index) = self.index_of(id) else {
+    /// A speaker has started, or couldn't. `sent` is what it was told is playing.
+    fn connected(&self, id: &str, attempt: u32, result: Result<(Link, Option<u8>), ConnectError>, sent: &NowPlaying) {
+        let wanted = self.index_of(id).filter(
+            |i| matches!(self.state.borrow().speakers[*i].state, Power::Connecting(current) if current == attempt),
+        );
+        // It may have been turned off since, and even on again.
+        let Some(index) = wanted else {
             if let Ok((link, _)) = result {
                 speakers::stop_in_background(link);
             }
             return;
         };
         let name = self.state.borrow().speakers[index].name.clone();
-        let still_wanted = matches!(self.state.borrow().speakers[index].state, Power::Connecting);
         match result {
-            Ok((link, _)) if !still_wanted => speakers::stop_in_background(link),
             Ok((link, volume)) => {
                 {
                     let mut state = self.state.borrow_mut();
+                    // The track may have changed while it was connecting.
+                    if state.track != NowPlaying::default() && !state.track.same_track(sent) {
+                        link.set_track(&state.track);
+                    }
                     let speaker = &mut state.speakers[index];
                     speaker.state = Power::On(link);
                     speaker.volume = volume;
+                    speaker.pending_volume = None;
                 }
                 self.refresh_row(index);
-                if self.selected() == Some(index) {
-                    self.show_selected();
-                }
+                self.show_volume(index);
                 self.say(&format!("{name} on."));
             }
             Err(error) => {
-                self.state.borrow_mut().speakers[index].state = Power::Off;
-                self.refresh_row(index);
+                self.power_off(index);
                 self.stop_capture_if_idle();
                 match error {
-                    ConnectError::Password if still_wanted => self.ask_password(index, &name),
-                    ConnectError::Password => {}
+                    ConnectError::Password => self.ask_password(index, &name),
                     ConnectError::Refused { mac, owner_only } => self.alert(&refused_message(&name, mac, owner_only)),
                     ConnectError::Failed(error) => self.say(&format!("Couldn't connect to {name}: {error}")),
                 }
@@ -1188,21 +1257,37 @@ impl App {
         }
     }
 
-    fn turn_off(&self, index: usize) {
-        let (name, old) = {
-            let mut state = self.state.borrow_mut();
+    /// Marks a speaker as off and returns what it was doing. Its own volume is forgotten, as it can
+    /// change before it's next on, and one muted from its buttons goes back to how loud it was.
+    fn power_off(&self, index: usize) -> Power {
+        let old = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
             let speaker = &mut state.speakers[index];
-            (speaker.name.clone(), std::mem::replace(&mut speaker.state, Power::Off))
+            speaker.volume = None;
+            speaker.pending_volume = None;
+            if let Some(volume) = state.muted.remove(&speaker.id) {
+                state.settings.speaker_mut(&speaker.id).airplay_volume = Some(volume);
+            }
+            std::mem::replace(&mut speaker.state, Power::Off)
         };
-        if let Power::On(link) = old {
+        self.refresh_row(index);
+        self.show_volume(index);
+        old
+    }
+
+    fn turn_off(&self, index: usize) {
+        let name = self.state.borrow().speakers[index].name.clone();
+        if let Power::On(link) = self.power_off(index) {
             speakers::stop_in_background(link);
         }
-        self.refresh_row(index);
         self.stop_capture_if_idle();
         self.say(&format!("{name} off."));
     }
 
     fn all_off(&self) {
+        // Nor should any still being looked for come on.
+        self.state.borrow_mut().reconnect.clear();
         let on: Vec<usize> =
             self.state.borrow().speakers.iter().enumerate().filter(|(_, s)| s.is_on()).map(|(i, _)| i).collect();
         if on.is_empty() {
@@ -1210,11 +1295,9 @@ impl App {
             return;
         }
         for index in on {
-            let old = std::mem::replace(&mut self.state.borrow_mut().speakers[index].state, Power::Off);
-            if let Power::On(link) = old {
+            if let Power::On(link) = self.power_off(index) {
                 speakers::stop_in_background(link);
             }
-            self.refresh_row(index);
         }
         self.stop_capture_if_idle();
         self.say("All speakers off.");
@@ -1244,6 +1327,7 @@ impl App {
                 }
             } else {
                 speaker.volume = Some(volume);
+                speaker.volume_set = Some(Instant::now());
                 match &speaker.state {
                     Power::On(Link::Cast(link)) => {
                         if let Err(error) = link.session.set_volume(volume) {
@@ -1258,6 +1342,10 @@ impl App {
     }
 
     fn nudge_volume(&self, step: i32) {
+        if self.selected().is_none() {
+            self.say("No speaker is selected.");
+            return;
+        }
         if !self.volume.is_enabled() {
             self.say("This speaker's volume isn't known yet.");
             return;
@@ -1266,6 +1354,18 @@ impl App {
         self.volume.set_value(value);
         self.set_volume(u8::try_from(value).unwrap_or(0));
         self.say(&format!("Volume {value}"));
+    }
+
+    /// Saves a delay that's been typed but not left yet, which is when the control reports it.
+    fn keep_typed_delay(&self) {
+        let Some(index) = self.selected() else { return };
+        let saved = {
+            let state = self.state.borrow();
+            state.settings.speaker(&state.speakers[index].id).delay_ms
+        };
+        if u32::try_from(self.delay.value()) != Ok(saved) {
+            self.delay_changed();
+        }
     }
 
     fn delay_changed(&self) {
@@ -1312,6 +1412,7 @@ impl App {
             state.ticks = state.ticks.wrapping_add(1);
             (state.ticks.is_multiple_of(CHECK_TICKS), state.ticks.is_multiple_of(TRACK_TICKS))
         };
+        self.read_cast_volumes();
         if check {
             self.check_speakers();
         }
@@ -1349,7 +1450,34 @@ impl App {
         }
     }
 
-    /// Notices network speakers that stopped, or that someone gave something else to play.
+    /// Shows a speaker's own volume after it was changed somewhere else.
+    fn volume_read(&self, index: usize, volume: u8, asked: Instant) {
+        if self.state.borrow_mut().speakers[index].volume_reported(volume, asked) {
+            self.refresh_row(index);
+            self.show_volume(index);
+        }
+    }
+
+    /// Cast devices say when their volume changes, so there's nothing to ask for.
+    fn read_cast_volumes(&self) {
+        let volumes: Vec<(usize, u8)> = self
+            .state
+            .borrow()
+            .speakers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match &s.state {
+                Power::On(Link::Cast(link)) => link.session.volume().map(|volume| (i, volume)),
+                _ => None,
+            })
+            .collect();
+        for (index, volume) in volumes {
+            self.volume_read(index, volume, Instant::now());
+        }
+    }
+
+    /// Notices network speakers that stopped, or that someone gave something else to play, and
+    /// reads the volume of the rest.
     fn check_speakers(&self) {
         let mut gone = Vec::new();
         {
@@ -1361,7 +1489,17 @@ impl App {
                         let _ = thread::Builder::new().name("check".into()).spawn(move || {
                             if speakers::still_ours(&renderer, &url) == Some(false) {
                                 post_to_ui(move || with_app(|app| app.lost(&id, Some(&url))));
+                                return;
                             }
+                            let asked = Instant::now();
+                            let Some(volume) = renderer.volume() else { return };
+                            post_to_ui(move || {
+                                with_app(|app| {
+                                    if let Some(index) = app.index_of(&id).filter(|i| app.plays(*i, &url)) {
+                                        app.volume_read(index, volume, asked);
+                                    }
+                                });
+                            });
                         });
                     }
                     Power::On(Link::AirPlay(session)) if !session.is_playing() => gone.push(speaker.id.clone()),
@@ -1376,25 +1514,27 @@ impl App {
         }
     }
 
+    /// Whether a UPnP speaker is on and was given the stream at `url`.
+    fn plays(&self, index: usize, url: &str) -> bool {
+        matches!(&self.state.borrow().speakers[index].state, Power::On(Link::Upnp(link)) if link.url() == url)
+    }
+
     /// A speaker stopped playing our audio. For UPnP, `url` says which stream it was checked on.
     fn lost(&self, id: &str, url: Option<&str>) {
         let Some(index) = self.index_of(id) else { return };
-        let ours = match (url, &self.state.borrow().speakers[index].state) {
-            (Some(url), Power::On(Link::Upnp(link))) => link.url() == url,
-            (None, Power::On(_)) => true,
-            _ => false,
+        let ours = match url {
+            Some(url) => self.plays(index, url),
+            None => matches!(self.state.borrow().speakers[index].state, Power::On(_)),
         };
         if !ours {
             return;
         }
         let name = self.state.borrow().speakers[index].name.clone();
-        let old = std::mem::replace(&mut self.state.borrow_mut().speakers[index].state, Power::Off);
         // A UPnP speaker has moved on, so it isn't told to stop. Others are tidied up.
-        match old {
+        match self.power_off(index) {
             Power::On(link @ (Link::AirPlay(_) | Link::Cast(_))) => speakers::stop_in_background(link),
             other => drop(other),
         }
-        self.refresh_row(index);
         self.stop_capture_if_idle();
         self.say(&format!("{name} stopped playing, so it's off."));
     }
@@ -1420,7 +1560,7 @@ impl App {
                 return;
             }
             state.reading_track = true;
-            let artwork = state.speakers.iter().any(|s| matches!(s.state, Power::On(Link::AirPlay(_))));
+            let artwork = state.speakers.iter().any(Speaker::shows_artwork);
             (state.track.clone(), artwork)
         };
         let source = self.track_source();
@@ -1468,6 +1608,7 @@ impl App {
     }
 
     fn closing(&self) {
+        self.keep_typed_delay();
         // Nothing queued for the UI thread may touch the window from here on.
         let timer = self.state.borrow_mut().timer.take();
         drop(timer);
@@ -1485,8 +1626,14 @@ impl App {
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {
             let mut state = self.state.borrow_mut();
-            state.settings.window = geometry.rect.map(|r| [r.x, r.y, r.width, r.height]);
+            // Not known while it's maximised or minimised, so the last place is kept for next time.
+            if let Some(r) = geometry.rect {
+                state.settings.window = Some([r.x, r.y, r.width, r.height]);
+            }
             state.settings.maximized = geometry.maximized;
+            for (id, volume) in std::mem::take(&mut state.muted) {
+                state.settings.speaker_mut(&id).airplay_volume = Some(volume);
+            }
             // Speakers still waiting to be found are remembered too, so a slow search doesn't
             // forget them.
             let mut on: Vec<String> = state.speakers.iter().filter(|s| s.is_on()).map(|s| s.id.clone()).collect();
@@ -1588,10 +1735,29 @@ fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Source, SourceEntry, source_index, source_refresh};
+    use std::time::{Duration, Instant};
+
+    use super::{Kind, Source, SourceEntry, Speaker, audio, source_index, source_refresh};
 
     fn entry(key: &str, source: Source) -> SourceEntry {
         SourceEntry { key: key.into(), label: key.into(), source }
+    }
+
+    #[test]
+    fn a_volume_set_here_outlasts_an_older_report() {
+        let device = audio::Device { id: "id".into(), name: "Name".into() };
+        let mut speaker = Speaker::new(Kind::Local(device));
+        let start = Instant::now();
+        assert!(speaker.volume_reported(30, start));
+        assert!(!speaker.volume_reported(30, start));
+        speaker.volume = Some(50);
+        speaker.volume_set = Some(start);
+        // Asked too soon for the speaker to have taken it in.
+        assert!(!speaker.volume_reported(30, start + Duration::from_secs(1)));
+        assert_eq!(speaker.volume, Some(50));
+        assert!(speaker.volume_reported(35, start + Duration::from_secs(5)));
+        speaker.pending_volume = Some(60);
+        assert!(!speaker.volume_reported(35, start + Duration::from_secs(9)));
     }
 
     #[test]

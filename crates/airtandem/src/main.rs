@@ -29,7 +29,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let settings = Settings::load(&dir);
     let level = std::env::var("AIRTANDEM_LOG").ok().and_then(|l| l.parse().ok()).unwrap_or(logkeeper::Level::Warn);
     let _log = Logkeeper::new(&dir, "airtandem")
         .with_crates([
@@ -41,6 +40,8 @@ fn main() {
             "airtandem_upnp",
         ])
         .init(level);
+    // After the log starts, so it says if they can't be read.
+    let settings = Settings::load(&dir);
 
     let started = wxdragon::main(move |_| {
         let window = app::App::open(settings, dir);
