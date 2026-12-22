@@ -213,17 +213,22 @@ pub fn stop_in_background(link: Link) {
 struct Served {
     url: String,
     relay: Relay,
-    closers: Arc<Mutex<Vec<TapCloser>>>,
+    /// Ends each stream being served. `None` once nothing more may be.
+    closers: Arc<Mutex<Option<Vec<TapCloser>>>>,
 }
 
 impl Served {
     fn start(player: IpAddr, hub: Arc<Hub>, delay_ms: u32) -> Result<Self, String> {
         let relay = Relay::start(player).map_err(|e| format!("couldn't start serving audio: {e}"))?;
-        let closers: Arc<Mutex<Vec<TapCloser>>> = Arc::default();
+        let closers = Arc::new(Mutex::new(Some(Vec::new())));
         let opened = Arc::clone(&closers);
         let open: Open = Arc::new(move || {
             let tap = hub.tap(delay_ms);
-            opened.lock().unwrap_or_else(PoisonError::into_inner).push(tap.closer());
+            match opened.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                Some(closers) => closers.push(tap.closer()),
+                // A request that arrived just as the speaker was turned off.
+                None => tap.closer().close(),
+            }
             Ok(Body { reader: Box::new(WavStream::new(tap)), length: None })
         });
         let url = relay.publish("audio/wav", "wav", open).map_err(|e| e.to_string())?;
@@ -234,7 +239,7 @@ impl Served {
 impl Drop for Served {
     fn drop(&mut self) {
         self.relay.withdraw(&self.url);
-        for closer in self.closers.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        for closer in self.closers.lock().unwrap_or_else(PoisonError::into_inner).take().into_iter().flatten() {
             closer.close();
         }
     }
@@ -286,11 +291,13 @@ pub fn still_ours(renderer: &Renderer, url: &str) -> Option<bool> {
     Some(renderer.state().ok()? != TransportState::Stopped)
 }
 
-/// Waits up to eight seconds for a speaker to load our stream.
-fn took_over(renderer: &Renderer, url: &str) -> bool {
+/// Waits up to eight seconds for a speaker to load our stream. Some never say what they're
+/// playing, so for those it's enough that they've asked for it.
+fn took_over(link: &NetworkLink) -> bool {
+    let (renderer, url) = (&link.renderer, link.url());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
-        if renderer.position().is_ok_and(|p| p.uri == url)
+        if renderer.position().is_ok_and(|p| p.uri == url || (p.uri.is_empty() && link.served.relay.asked(url)))
             && renderer.state().is_ok_and(|s| s != TransportState::Stopped)
         {
             return true;
@@ -337,7 +344,7 @@ fn connect_upnp(
         tries += 1;
         let started = link.renderer.set_uri(link.url(), &didl).and_then(|()| link.renderer.play());
         match started {
-            Ok(()) if took_over(&link.renderer, link.url()) => break,
+            Ok(()) if took_over(&link) => break,
             Ok(()) if tries >= 2 => return Err("it didn't start playing".into()),
             Err(error) if tries >= 2 => return Err(error.to_string()),
             _ => std::thread::sleep(std::time::Duration::from_secs(2)),
