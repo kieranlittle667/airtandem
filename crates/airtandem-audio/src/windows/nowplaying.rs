@@ -111,8 +111,7 @@ fn image_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" }
 }
 
-/// The app's media session, or for `None` whichever session Windows thinks is current.
-/// The media session for `app`, or the one Windows thinks is current.
+/// The media session for `app`, or for `None` the one Windows thinks is current.
 fn find_session(app: Option<&str>) -> Option<Session> {
     let manager = Manager::RequestAsync().ok()?.join().ok()?;
     match app {

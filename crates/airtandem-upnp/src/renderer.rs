@@ -20,7 +20,7 @@ struct Service {
     url: Url,
 }
 
-/// A player that can be sent songs to play.
+/// A player that can be sent audio to play.
 #[derive(Clone)]
 pub struct Renderer {
     /// What the player calls itself, such as "Kitchen".
@@ -45,7 +45,7 @@ impl std::fmt::Debug for Renderer {
 pub enum TransportState {
     Playing,
     Paused,
-    /// Loading, or between songs.
+    /// Loading, or between tracks.
     Transitioning,
     /// Stopped, or with nothing loaded.
     Stopped,
@@ -53,7 +53,7 @@ pub enum TransportState {
 
 #[derive(Debug, Clone, Default)]
 pub struct Position {
-    /// The address of the song the player is on.
+    /// The address the player is playing.
     pub uri: String,
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -236,13 +236,13 @@ impl Renderer {
         self.call(&self.transport, action, args)
     }
 
-    /// Loads a song, to play when told to. `metadata` is its DIDL-Lite description.
+    /// Loads an address, to play when told to. `metadata` is its DIDL-Lite description.
     pub fn set_uri(&self, uri: &str, metadata: &str) -> Result<()> {
         self.av("SetAVTransportURI", &[("CurrentURI", uri.to_owned()), ("CurrentURIMetaData", metadata.to_owned())])
             .map(drop)
     }
 
-    /// Readies the song to follow, so the player can move on without a gap.
+    /// Readies the address to follow, so the player can move on without a gap.
     pub fn set_next_uri(&self, uri: &str, metadata: &str) -> Result<()> {
         self.av("SetNextAVTransportURI", &[("NextURI", uri.to_owned()), ("NextURIMetaData", metadata.to_owned())])
             .map(drop)
@@ -250,10 +250,6 @@ impl Renderer {
 
     pub fn play(&self) -> Result<()> {
         self.av("Play", &[("Speed", "1".into())]).map(drop)
-    }
-
-    pub fn pause(&self) -> Result<()> {
-        self.av("Pause", &[]).map(drop)
     }
 
     pub fn stop(&self) -> Result<()> {

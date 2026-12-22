@@ -1,8 +1,7 @@
-//! A small web server that gives one player the songs it is asked to play.
+//! A small web server that gives one player the audio it is asked to play.
 //!
-//! Each song is served at an address made of 128 random bits, only to the player's own address,
-//! and only for as long as it is published. The server's address and sign-in details never leave
-//! this computer.
+//! The audio is served at an address made of 128 random bits, only to the player's own address,
+//! and only for as long as it is published.
 
 use std::{
     collections::HashMap,
@@ -19,14 +18,14 @@ use std::{
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 
-/// A song's audio on its way.
+/// Audio on its way.
 pub struct Body {
     pub reader: Box<dyn Read + Send>,
     /// Its size in bytes, if known. Without it the player can't skip ahead by itself.
     pub length: Option<u64>,
 }
 
-/// Gets a song's audio, whenever the player asks for it.
+/// Gets the audio, whenever the player asks for it.
 pub type Open = Arc<dyn Fn() -> io::Result<Body> + Send + Sync>;
 
 #[derive(Clone)]
@@ -116,8 +115,8 @@ impl Relay {
         Ok(Self { shared, address })
     }
 
-    /// Makes a song available, and returns the address to give the player. `extension` is only
-    /// for players that judge a song by its address.
+    /// Makes audio available, and returns the address to give the player. `extension` is only for
+    /// players that judge the format by the address.
     pub fn publish(&self, content_type: &str, extension: &str, open: Open) -> io::Result<String> {
         let token = token();
         if token.is_empty() {
@@ -133,20 +132,20 @@ impl Relay {
         Ok(format!("http://{}/{name}", self.address))
     }
 
-    /// Whether the player has asked for the audio of a song given out by `publish`.
+    /// Whether the player has asked for the audio at an address given out by `publish`.
     pub fn asked(&self, url: &str) -> bool {
         let items = self.shared.items.lock().unwrap_or_else(PoisonError::into_inner);
         token_of(url).and_then(|t| items.get(&t)).is_some_and(|item| item.asked.load(Ordering::Acquire))
     }
 
-    /// Stops serving a song given out by `publish`.
+    /// Stops serving an address given out by `publish`.
     pub fn withdraw(&self, url: &str) {
         if let Some(token) = token_of(url) {
             self.shared.items.lock().unwrap_or_else(PoisonError::into_inner).remove(&token);
         }
     }
 
-    /// The address players are given for songs, up to the final slash.
+    /// The computer and port in the addresses given out by `publish`.
     pub fn address(&self) -> SocketAddr {
         self.address
     }
@@ -199,7 +198,7 @@ fn range_start(lines: &[String]) -> Option<u64> {
         name.trim().eq_ignore_ascii_case("range").then(|| value.trim().to_owned())
     })?;
     let spec = value.strip_prefix("bytes=")?;
-    // A list of ranges, or the last bytes, are rare enough to answer with the whole song.
+    // A list of ranges, or the last bytes, are rare enough to answer with all of it.
     if spec.contains(',') {
         return None;
     }
@@ -227,7 +226,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     let mut body = match (item.open)() {
         Ok(body) => body,
         Err(error) => {
-            tracing::warn!(%error, "couldn't get a song for the player");
+            tracing::warn!(%error, "couldn't get the audio for the player");
             return reply(&mut stream, "502 Bad Gateway", &[]);
         }
     };

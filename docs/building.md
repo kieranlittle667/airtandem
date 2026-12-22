@@ -34,7 +34,7 @@ Edit [the user guide](guide.md) to change the F1 help. The build converts it to 
 
 ## Run the tests
 
-From the repository root, run the workspace tests. They don't send audio to your speakers.
+From the repository root, run the workspace tests. They don't send audio to your speakers. Some briefly announce a test receiver on your network.
 
 ```powershell
 cargo test --workspace --locked
@@ -68,6 +68,7 @@ cargo run -p airtandem-audio --example watch -- 60 "Kitchen"
 - `cargo run -p airtandem-audio --example cable` sends a tone through VB-Audio Virtual Cable and records the other end. Only this check needs the virtual cable.
 - `cargo run -p airtandem-audio --example receive -- 30` advertises **AirTandem test receiver** for 30 seconds. Send audio to it from another PC to see the amount and level of incoming audio without playing it.
 - `cargo run -p airtandem-airplay --example remote` starts the remote control server and prints test commands without controlling a player.
+- `cargo run -p airtandem-airplay --example refused -- "Kitchen"` connects to an AirPlay speaker, sends silence without changing its volume, and prints why the speaker refused if it did. It interrupts anything already playing there.
 
 ## Send audio to a real speaker
 

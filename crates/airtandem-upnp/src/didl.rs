@@ -1,21 +1,7 @@
-//! The description of a song that goes with its address, in the DIDL-Lite form players expect.
+//! The description of what's playing that goes with its address, in the DIDL-Lite form players
+//! expect.
 
 use crate::{renderer::format_time, xml::escape};
-
-/// The media type for a file ending, as players are told it.
-pub fn mime_for(suffix: &str) -> &'static str {
-    match suffix.to_ascii_lowercase().as_str() {
-        "mp3" => "audio/mpeg",
-        "flac" => "audio/flac",
-        "m4a" | "m4b" | "mp4" | "alac" => "audio/mp4",
-        "aac" => "audio/aac",
-        "ogg" | "oga" | "opus" => "audio/ogg",
-        "wav" => "audio/wav",
-        "aif" | "aiff" => "audio/aiff",
-        "mka" => "audio/x-matroska",
-        _ => "application/octet-stream",
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct Metadata {
@@ -27,7 +13,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    /// The document, for a song served at `uri`.
+    /// The document, for audio served at `uri`.
     pub fn didl(&self, uri: &str) -> String {
         let duration = self.duration_ms.map(|ms| format!(" duration=\"{}\"", format_time(ms))).unwrap_or_default();
         let mut out = String::from(

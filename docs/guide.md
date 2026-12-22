@@ -164,7 +164,7 @@ AirTandem can also receive audio, so another computer can play through this one'
 2. On the computer that's sending, press F5 in AirTandem. This computer appears in the Speakers list as "AirTandem on" and its computer name, as a UPnP speaker.
 3. Turn it on like any other speaker.
 
-The audio plays on the receiving computer's default sound device. The sender's Volume slider sets the level, and the receiving computer's own volume still applies. Most other apps that send to UPnP speakers can use it too, as long as they send WAV or uncompressed audio.
+The audio plays on the receiving computer's default sound device. The sender's Volume slider sets the level, and the receiving computer's own volume still applies. Most other apps that send to UPnP speakers can use it too, as long as they send 16-bit WAV or 16-bit uncompressed audio.
 
 Receiving is off by default. Once enabled, it stays enabled across restarts. Other devices on the network can send audio to this PC, so only use this on a trusted network. Untick **Receive audio from other computers** in the **File** menu to stop receiving.
 
@@ -278,5 +278,5 @@ Reproduce the problem, then exit and start AirTandem normally to return to the u
 - Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs) for the setting to change.
 - AirTandem can't mute an app on this computer while sending it. See [I hear the app on this computer as well as the speakers](#i-hear-the-app-on-this-computer-as-well-as-the-speakers) for a workaround.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
-- Receiving only plays WAV and uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
+- Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.
