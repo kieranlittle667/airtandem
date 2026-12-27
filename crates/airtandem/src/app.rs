@@ -45,6 +45,7 @@ const ID_RECEIVE: i32 = 10_014;
 const ID_UPDATE: i32 = 10_015;
 const ID_UPDATE_AT_START: i32 = 10_016;
 const ID_SILENCE: i32 = 10_017;
+const ID_PAUSE: i32 = 10_018;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -54,6 +55,18 @@ const CHECK_TICKS: u32 = 20;
 const SEARCH_SECONDS: u64 = 4;
 /// Ticks between looks at what the source is playing.
 const TRACK_TICKS: u32 = 8;
+
+/// How long the app has to pause before AirTandem closes anyway.
+const PAUSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Pauses an app, and waits a moment for the sound it had already sent to play out.
+fn pause_app(name: &str) {
+    if audio::pause(name) {
+        thread::sleep(Duration::from_millis(250));
+    } else {
+        tracing::debug!(name, "the source couldn't be paused");
+    }
+}
 
 /// Where to look for what's playing.
 #[derive(Clone)]
@@ -173,6 +186,7 @@ fn menu_bar() -> MenuBar {
     source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
     source.append(ID_SOUND, &menu_label("Sound adjustments...", "Ctrl+E"), "", ItemKind::Normal);
     source.append(ID_SILENCE, "Silence the source on this computer", "", ItemKind::Check);
+    source.append(ID_PAUSE, "Pause the source when the last speaker goes off", "", ItemKind::Check);
     let speakers = Menu::builder().build();
     speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
     speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
@@ -294,6 +308,7 @@ impl App {
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
             bar.check_item(ID_SILENCE, app.state.borrow().settings.silence_source);
+            bar.check_item(ID_PAUSE, app.state.borrow().settings.pause_source);
             if update::available() {
                 bar.check_item(ID_UPDATE_AT_START, !app.state.borrow().settings.updates_off);
             }
@@ -677,6 +692,7 @@ impl App {
             ID_SOURCE => self.source.set_focus(),
             ID_SOUND => self.sound_dialog(),
             ID_SILENCE => self.toggle_silence(),
+            ID_PAUSE => self.toggle_pause(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
             ID_VOLUME_UP => self.nudge_volume(5),
@@ -873,6 +889,35 @@ impl App {
         });
     }
 
+    /// Turns pausing the source when the last speaker goes off on or off.
+    fn toggle_pause(&self) {
+        let on = {
+            let mut state = self.state.borrow_mut();
+            state.settings.pause_source = !state.settings.pause_source;
+            state.settings.pause_source
+        };
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_PAUSE, on);
+        }
+        self.save_settings();
+        self.say(if on {
+            "The source app will be paused when the last speaker goes off."
+        } else {
+            "The source app will keep playing when the last speaker goes off."
+        });
+    }
+
+    /// The app to pause once no speaker is on, if that's turned on.
+    fn app_to_pause(&self) -> Option<String> {
+        if !self.state.borrow().settings.pause_source {
+            return None;
+        }
+        match self.track_source() {
+            TrackSource::App { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     fn refresh_sources(&self) {
         // An app opened since may still have its volume turned down from before.
         if let Some(silencer) = &self.state.borrow().silencer {
@@ -1011,6 +1056,22 @@ impl App {
         if idle {
             let capture = self.state.borrow_mut().capture.take();
             drop(capture);
+        }
+    }
+
+    /// Stops capturing if a speaker that was on was the last one, pausing the app first if that's
+    /// turned on. The app stays silent on this computer until it has paused.
+    fn speakers_ended(&self) {
+        if self.state.borrow().speakers.iter().any(Speaker::is_on) {
+            return;
+        }
+        let Some(capture) = self.state.borrow_mut().capture.take() else { return };
+        if let Some(app) = self.app_to_pause() {
+            // The capture goes with the thread, or ends here if there's no thread.
+            let _ = thread::Builder::new().name("pause".into()).spawn(move || {
+                pause_app(&app);
+                drop(capture);
+            });
         }
     }
 
@@ -1387,7 +1448,7 @@ impl App {
         if let Power::On(link) = self.power_off(index) {
             speakers::stop_in_background(link);
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say(&format!("{name} off."));
     }
 
@@ -1405,7 +1466,7 @@ impl App {
                 speakers::stop_in_background(link);
             }
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say("All speakers off.");
     }
 
@@ -1634,7 +1695,7 @@ impl App {
             Power::On(link @ (Link::AirPlay(_) | Link::Cast(_))) => speakers::stop_in_background(link),
             other => drop(other),
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say(&format!("{name} stopped playing, so it's off."));
     }
 
@@ -1729,6 +1790,17 @@ impl App {
         if let Some(tray) = self.state.borrow_mut().tray.take() {
             tray.remove_icon();
             tray.destroy();
+        }
+        let capturing = self.state.borrow().capture.is_some();
+        if let Some(app) = self.app_to_pause().filter(|_| capturing) {
+            let (done, wait) = mpsc::channel();
+            let started = thread::Builder::new().name("pause".into()).spawn(move || {
+                pause_app(&app);
+                let _ = done.send(());
+            });
+            if started.is_ok() {
+                let _ = wait.recv_timeout(PAUSE_WAIT);
+            }
         }
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {

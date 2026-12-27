@@ -9,6 +9,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [The main window](#the-main-window)
 - [Choosing what to send](#choosing-what-to-send)
 - [Silencing the source on this computer](#silencing-the-source-on-this-computer)
+- [Pausing the source when the speakers go off](#pausing-the-source-when-the-speakers-go-off)
 - [Turning speakers on and off](#turning-speakers-on-and-off)
 - [Kinds of speaker](#kinds-of-speaker)
 - [What's playing](#whats-playing)
@@ -76,7 +77,7 @@ To choose a different source, press **Ctrl+L**. Each arrow key changes the sourc
 To hear an app only on your speakers, choose **Source**, **Silence the source on this computer**. While a speaker is on, the app is silent on this computer and everything else, such as your screen reader, is heard as usual. This is off by default, and AirTandem remembers it.
 
 - It only works when an app is the source. All system audio and inputs aren't affected.
-- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. Pause it first if you don't want that.
+- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. To stop that, turn on [pausing the source](#pausing-the-source-when-the-speakers-go-off).
 - Screen readers are never silenced, even if you choose one as the source.
 - Your speakers on this computer still play if you turn them on in the Speakers list.
 - If you change this while a speaker is on, you'll hear a short gap in the sound.
@@ -84,6 +85,12 @@ To hear an app only on your speakers, choose **Source**, **Silence the source on
 AirTandem does this by turning the app's volume in Windows almost all the way down, and turning up what it sends by as much. The volume mixer shows the app at 0 meanwhile. If you change it there, the speakers follow and the app is silenced again.
 
 If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, within a few seconds of the app being open, or raise it in the volume mixer.
+
+## Pausing the source when the speakers go off
+
+Choose **Source**, **Pause the source when the last speaker goes off** to have AirTandem pause the source app when you turn off the last speaker, when that speaker stops by itself, or when you close AirTandem. Otherwise the app plays on, and you may hear it on this computer. This is off by default, and AirTandem remembers it.
+
+It works with apps that show their track in the Windows media controls. Others play on. AirTandem doesn't start the app again when you turn a speaker back on.
 
 ## Turning speakers on and off
 

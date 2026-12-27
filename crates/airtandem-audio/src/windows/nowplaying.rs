@@ -178,6 +178,16 @@ pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
     press_media_key(command)
 }
 
+/// Pauses an app through its media session, and says whether it's paused now. Unlike [`control`], this
+/// never presses the media key: that could start an app that's already paused, or reach another one.
+pub fn pause(app: &str) -> bool {
+    let _com = Com::init();
+    let Some(session) = find_session(Some(&app.to_lowercase())) else { return false };
+    let playing = session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).map(|s| s == Status::Playing);
+    already_done(MediaCommand::Pause, playing.ok())
+        || session.TryPauseAsync().and_then(|operation| operation.join()).unwrap_or(false)
+}
+
 /// Whether the app is already doing as it's asked. An app may turn the request down then, and the
 /// media key sent instead would do the opposite, as it plays and pauses in turn.
 fn already_done(command: MediaCommand, playing: Option<bool>) -> bool {

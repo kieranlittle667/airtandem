@@ -9,7 +9,7 @@ mod silence;
 
 pub use capture::{Capture, Source};
 pub use devices::{Device, Direction, devices};
-pub use nowplaying::{MediaCommand, NowPlaying, control, from_title, now_playing, system_now_playing};
+pub use nowplaying::{MediaCommand, NowPlaying, control, from_title, now_playing, pause, system_now_playing};
 pub use render::{Gain, LocalOutput};
 pub use sessions::{AudioApp, apps};
 pub use silence::{Silenced, Silencer, is_screen_reader};
