@@ -3,6 +3,7 @@
 //! Everything that talks to the network runs on a worker thread; these functions block.
 
 use std::{
+    collections::HashSet,
     net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -82,7 +83,7 @@ impl Speaker {
     pub fn new(kind: Kind) -> Self {
         let (id, name) = match &kind {
             Kind::Upnp(renderer) => (format!("upnp:{}", renderer.id), renderer.name.clone()),
-            Kind::AirPlay { device, .. } => (format!("airplay:{}", device.id), device.name.clone()),
+            Kind::AirPlay { device, .. } => (airplay_id(device), device.name.clone()),
             Kind::Cast(device) => (format!("cast:{}", device.id), device.name.clone()),
             Kind::Local(device) => (format!("local:{}", device.id), device.name.clone()),
         };
@@ -113,6 +114,14 @@ impl Speaker {
 
     pub fn is_on(&self) -> bool {
         !matches!(self.state, State::Off)
+    }
+
+    /// The id the second HomePod of a stereo pair has when it's listed by itself.
+    pub fn partner_id(&self) -> Option<String> {
+        match &self.kind {
+            Kind::AirPlay { device, .. } => device.partner.as_ref().map(|partner| airplay_id(partner)),
+            _ => None,
+        }
     }
 
     /// Whether what's playing includes cover art worth reading for this speaker.
@@ -174,6 +183,37 @@ pub fn merge(renderers: Vec<Renderer>, airplay: Vec<AirPlayDevice>, cast: Vec<Ca
     kinds.extend(renderers.into_iter().flatten().map(|r| Kind::Upnp(Box::new(r))));
     kinds.extend(cast.into_iter().map(|d| Kind::Cast(Box::new(d))));
     kinds
+}
+
+fn airplay_id(device: &AirPlayDevice) -> String {
+    format!("airplay:{}", device.id)
+}
+
+/// Adds the speakers a search found to those kept from before. A search can miss that two HomePods
+/// are a pair, so one kept by itself gives way to its pair, and one that's half of a pair that's
+/// kept isn't listed again. Returns the speakers that gave way, each with its pair's id.
+pub fn add_found(kept: &mut Vec<Speaker>, found: Vec<Speaker>) -> Vec<(String, Speaker)> {
+    let mut replaced = Vec::new();
+    for speaker in found {
+        if let Some(partner) = speaker.partner_id() {
+            let is_half = |k: &mut Speaker| k.partner_id().is_none() && (k.id == speaker.id || k.id == partner);
+            replaced.extend(kept.extract_if(.., is_half).map(|half| (speaker.id.clone(), half)));
+        }
+        if !kept.iter().any(|k| k.id == speaker.id || k.partner_id().as_ref() == Some(&speaker.id)) {
+            kept.push(speaker);
+        }
+    }
+    replaced
+}
+
+/// Moves the second HomePod of each pair in `reconnect`, the speakers to turn back on, to the pair.
+/// It isn't listed by itself any more, so it would otherwise wait there for good.
+pub fn reconnect_as_pairs(speakers: &[Speaker], reconnect: &mut HashSet<String>) {
+    for speaker in speakers {
+        if speaker.partner_id().is_some_and(|partner| reconnect.remove(&partner)) && !speaker.is_on() {
+            reconnect.insert(speaker.id.clone());
+        }
+    }
 }
 
 pub enum Link {
@@ -438,6 +478,76 @@ mod tests {
     use airtandem_upnp::Receiver;
 
     use super::*;
+
+    /// A HomePod by itself, or with its partner.
+    fn homepod(id: &str, partner: Option<&str>) -> Speaker {
+        let device = |id: &str, partner| AirPlayDevice {
+            name: "Office".into(),
+            id: id.into(),
+            model: "AudioAccessory5,1".into(),
+            address: std::net::Ipv4Addr::LOCALHOST,
+            port: 7000,
+            needs_password: false,
+            plain_audio: true,
+            airplay2: true,
+            owner_only: false,
+            partner,
+        };
+        let partner = partner.map(|id| Box::new(device(id, None)));
+        Speaker::new(Kind::AirPlay { device: Box::new(device(id, partner)), fallback: None })
+    }
+
+    fn on(mut speaker: Speaker) -> Speaker {
+        speaker.state = State::Connecting(1);
+        speaker
+    }
+
+    fn ids(speakers: &[Speaker]) -> Vec<(&str, bool)> {
+        speakers.iter().map(|s| (s.id.as_str(), s.partner_id().is_some())).collect()
+    }
+
+    #[test]
+    fn a_homepod_on_by_itself_gives_way_to_its_pair() {
+        // Either half may have been the only one found before, or both by themselves.
+        for halves in [vec!["A"], vec!["B"], vec!["A", "B"]] {
+            let mut kept: Vec<Speaker> = halves.iter().map(|id| on(homepod(id, None))).collect();
+            kept.push(on(homepod("C", None)));
+            let replaced = add_found(&mut kept, vec![homepod("A", Some("B")), homepod("C", None)]);
+            assert_eq!(ids(&kept), [("airplay:C", false), ("airplay:A", true)]);
+            let replaced: Vec<_> = replaced.iter().map(|(pair, half)| (pair.as_str(), half.id.as_str())).collect();
+            let expected: Vec<String> = halves.iter().map(|id| format!("airplay:{id}")).collect();
+            assert_eq!(replaced, expected.iter().map(|id| ("airplay:A", id.as_str())).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_pair_thats_on_stays_when_a_search_misses_that_its_one() {
+        let mut kept = vec![on(homepod("A", Some("B")))];
+        let replaced = add_found(&mut kept, vec![homepod("A", None), homepod("B", None), homepod("C", None)]);
+        assert!(replaced.is_empty());
+        assert_eq!(ids(&kept), [("airplay:A", true), ("airplay:C", false)]);
+        // Found again as it is, it isn't restarted.
+        assert!(add_found(&mut kept, vec![homepod("A", Some("B"))]).is_empty());
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn the_second_homepod_isnt_left_waiting_to_be_turned_on() {
+        let saved = |ids: &[&str]| ids.iter().map(|id| format!("airplay:{id}")).collect::<HashSet<_>>();
+        for before in [saved(&["A", "B", "D"]), saved(&["B", "D"])] {
+            let mut reconnect = before;
+            reconnect_as_pairs(&[homepod("A", Some("B"))], &mut reconnect);
+            assert_eq!(reconnect, saved(&["A", "D"]));
+        }
+        // Already on, so there's nothing to turn on.
+        let mut reconnect = saved(&["B", "D"]);
+        reconnect_as_pairs(&[on(homepod("A", Some("B")))], &mut reconnect);
+        assert_eq!(reconnect, saved(&["D"]));
+        // Not a pair, so both are turned on as before.
+        let mut reconnect = saved(&["A", "B"]);
+        reconnect_as_pairs(&[homepod("A", None), homepod("B", None)], &mut reconnect);
+        assert_eq!(reconnect, saved(&["A", "B"]));
+    }
 
     #[test]
     fn this_computers_own_receiver_is_left_out() {
