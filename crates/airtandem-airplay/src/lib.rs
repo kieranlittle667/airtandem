@@ -22,6 +22,7 @@ use std::{
 
 use airtandem_audio::Tap;
 use pairing::{HapCipher, derive_key};
+use remote::RemoteCommand;
 use rtsp::{Response, Rtsp};
 use stream::{AudioCipher, Ports, Receiver, Sockets, Streamer};
 use tracing::{debug, info, warn};
@@ -449,17 +450,19 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
-/// The largest event a receiver may send. Nothing is done with them, so this is plenty.
+/// The largest event a receiver may send. The ones that matter are far smaller.
 const MAX_EVENT: usize = 1024 * 1024;
 
-/// The connection an AirPlay 2 receiver sends events over. It only needs polite answers.
+/// The connection an AirPlay 2 receiver sends events over, such as a touch on a HomePod. Every
+/// event needs a polite answer.
 struct EventChannel {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EventChannel {
-    fn open(address: SocketAddr, shared: &[u8]) -> Result<Self> {
+    /// Commands are passed on as coming from the session numbered `remote`.
+    fn open(address: SocketAddr, shared: &[u8], remote: u32) -> Result<Self> {
         // Some receivers open the port a moment after saying where it is.
         let mut stream = None;
         for _ in 0..5 {
@@ -480,7 +483,8 @@ impl EventChannel {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || answer_events(stream, cipher, &stopping));
+        let thread =
+            thread::spawn(move || answer_events(stream, cipher, &stopping, |command| remote::deliver(command, remote)));
         Ok(Self { stop, thread: Some(thread) })
     }
 }
@@ -501,7 +505,7 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
-fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool) {
+fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool, act: impl Fn(RemoteCommand)) {
     use std::io::{Read, Write};
     let mut received = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -512,7 +516,13 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(_) => return,
         };
-        let Ok(opened) = cipher.decrypt(&chunk[..count]) else { return };
+        let opened = match cipher.decrypt(&chunk[..count]) {
+            Ok(opened) => opened,
+            Err(error) => {
+                warn!("stopped reading a speaker's events: {error}");
+                return;
+            }
+        };
         received.extend(opened);
         while let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&received[..end]).into_owned();
@@ -523,12 +533,16 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             if received.len() < end + 4 + length {
                 break;
             }
+            let command = RemoteCommand::from_event(&received[end + 4..end + 4 + length]);
             received.drain(..end + 4 + length);
             let cseq = header_value(&head, "cseq").unwrap_or_default();
             debug!("speaker event: {}", head.lines().next().unwrap_or_default());
             let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
             if stream.write_all(&cipher.encrypt(reply.as_bytes())).is_err() {
                 return;
+            }
+            if let Some(command) = command {
+                act(command);
             }
         }
     }
@@ -569,14 +583,16 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
     base.insert("isMultiSelectAirPlay".into(), true.into());
     base.insert("groupContainsGroupLeader".into(), false.into());
     base.insert("name".into(), "AirTandem".into());
-    base.insert("senderSupportsRelay".into(), false.into());
+    // Without this, a HomePod keeps touches and what Siri hears to itself.
+    base.insert("senderSupportsRelay".into(), true.into());
     base.insert("statsCollectionEnabled".into(), false.into());
     let body = plist_body(&base.into())?;
     let response = rtsp.request("SETUP", None, &[], Some(("application/x-apple-binary-plist", &body)), None)?;
     check(&response, "the session")?;
     let reply = plist_reply(&response)?;
     let event_port = integer(&reply, "eventPort").ok_or("the speaker didn't give an event port")?;
-    background.events = Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared)?);
+    background.events =
+        Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared, rtsp.active_remote)?);
 
     let audio_key = derive_key(&shared, "Events-Salt", "Events-Write-Encryption-Key");
     let mut stream = plist::Dictionary::new();
@@ -1059,6 +1075,63 @@ mod tests {
         let gone = device(1, mini, true);
         assert!(set_up_together(&[&lead, &gone], Version::One, None).is_err());
         assert!(first.1.lock().unwrap().iter().any(|line| line.starts_with("TEARDOWN")));
+    }
+
+    #[test]
+    fn a_touch_on_the_speaker_arrives_as_a_command() {
+        use std::io::{Read, Write};
+        let event = |kind: &str, code: Option<&str>, number: Option<&str>| {
+            let mut event = plist::Dictionary::new();
+            event.insert("type".into(), kind.into());
+            if let Some(code) = code {
+                event.insert("value".into(), code.into());
+            }
+            if let Some(number) = number {
+                event.insert("modernMediaRemoteCommand".into(), number.into());
+            }
+            // Real ones are long enough to need more than one encrypted frame.
+            event.insert("params".into(), "x".repeat(1200).into());
+            let body = plist_body(&event.into()).unwrap();
+            let head = format!("POST /command RTSP/1.0\r\nCSeq: 7\r\nContent-Length: {}\r\n\r\n", body.len());
+            [head.into_bytes(), body].concat()
+        };
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut speaker, _) = listener.accept().unwrap();
+        let mut cipher = HapCipher::new(&[1; 32], &[2; 32]);
+        let commands = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (commands, stop) = (&commands, &stop);
+            let reading = scope.spawn(move || {
+                let cipher = HapCipher::new(&[2; 32], &[1; 32]);
+                answer_events(ours, cipher, stop, |command| commands.lock().unwrap().push(command));
+            });
+            let events = [
+                event("sendMediaRemoteCommand", Some("plps"), Some("2")),
+                event("updateInfo", None, None),
+                event("sendMediaRemoteCommand", Some("dvlc"), None),
+                event("sendMediaRemoteCommand", None, Some("1")),
+                event("sendMediaRemoteCommand", Some("nitm"), None),
+            ];
+            for event in events {
+                for piece in cipher.encrypt(&event).chunks(700) {
+                    speaker.write_all(piece).unwrap();
+                }
+                let mut reply = Vec::new();
+                let mut chunk = [0; 512];
+                while !reply.ends_with(b"\r\n\r\n") {
+                    let count = speaker.read(&mut chunk).unwrap();
+                    assert!(count > 0, "hung up");
+                    reply.extend(cipher.decrypt(&chunk[..count]).unwrap());
+                }
+                assert!(reply.starts_with(b"RTSP/1.0 200 OK\r\nCSeq: 7"));
+            }
+            drop(speaker);
+            reading.join().unwrap();
+        });
+        let expected = [RemoteCommand::PlayPause, RemoteCommand::Pause, RemoteCommand::Next];
+        assert_eq!(*commands.lock().unwrap(), expected);
     }
 
     fn port_id(port: u16) -> String {
