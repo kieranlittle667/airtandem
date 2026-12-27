@@ -127,6 +127,12 @@ Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjus
 
 UPnP, Google Cast and this computer's speakers can't send commands back.
 
+### HomePod touch and Siri
+
+Tap the top of a HomePod to pause or resume, double-tap for the next track, and triple-tap for the previous one. With a stereo pair, either HomePod works. The sound takes two to three seconds to follow, as the HomePod first plays what it has already received.
+
+You can also ask Siri on the HomePod to pause, resume, or go to the next or previous track. To carry on after pausing, say “resume”. If you say “play”, Siri may start something from Apple Music instead, which disconnects the HomePod from AirTandem. The same can happen with “resume” after you've asked Siri to stop. The HomePod doesn't tell AirTandem about these requests. To carry on after “stop”, press play in the source app or press Ctrl+Alt+Shift+P.
+
 ## Volume
 
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
