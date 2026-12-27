@@ -981,8 +981,9 @@ impl App {
     /// Takes in the speakers a search found: this computer's devices, or the network's.
     fn found(&self, network: Option<Vec<Kind>>, local: Vec<audio::Device>) {
         let finished = network.is_some();
-        let count = {
-            let mut state = self.state.borrow_mut();
+        let (count, replaced) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
             let is_local = |s: &Speaker| s.kind.is_local();
             let fresh: Vec<Speaker> = match network {
                 Some(network) => network.into_iter().map(Speaker::new).collect(),
@@ -994,25 +995,52 @@ impl App {
                 .into_iter()
                 .filter(|s| s.is_on() || is_local(s) == finished)
                 .collect();
-            for speaker in fresh {
-                if !kept.iter().any(|k| k.id == speaker.id) {
-                    kept.push(speaker);
+            let replaced = speakers::add_found(&mut kept, fresh);
+            for (_, half) in &replaced {
+                if let Some(volume) = state.muted.remove(&half.id) {
+                    state.settings.speaker_mut(&half.id).airplay_volume = Some(volume);
                 }
             }
+            speakers::reconnect_as_pairs(&kept, &mut state.reconnect);
             kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             state.speakers = kept;
             if finished {
                 state.searching = false;
             }
-            state.speakers.len()
+            (state.speakers.len(), replaced)
         };
         self.refresh_rows();
+        self.restart_as_pairs(replaced);
         self.reconnect_found();
         if finished {
             let noun = if count == 1 { "speaker" } else { "speakers" };
             self.say(&format!("Found {count} {noun}."));
         } else {
             self.frame.set_status_text("Searching for network speakers", 0);
+        }
+    }
+
+    /// Turns on the pair of each HomePod that was on by itself, once that one has stopped.
+    fn restart_as_pairs(&self, replaced: Vec<(String, Speaker)>) {
+        let mut pairs: HashMap<String, Vec<Link>> = HashMap::new();
+        for (pair, half) in replaced {
+            let links = pairs.entry(pair).or_default();
+            if let Power::On(link) = half.state {
+                links.push(link);
+            }
+        }
+        for (pair, links) in pairs {
+            let _ = thread::Builder::new().name("pair".into()).spawn(move || {
+                links.into_iter().for_each(Link::stop);
+                post_to_ui(move || {
+                    with_app(|app| {
+                        let index = app.index_of(&pair).filter(|i| !app.state.borrow().speakers[*i].is_on());
+                        if let Some(index) = index {
+                            app.turn_on(index);
+                        }
+                    });
+                });
+            });
         }
     }
 
