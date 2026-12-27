@@ -14,7 +14,7 @@ use airtandem_airplay::remote::{Remote, RemoteCommand};
 use airtandem_audio::{
     Adjustments, Hub,
     effects::{BANDS, MAX_GAIN_DB},
-    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Source},
+    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Silencer, Source},
 };
 use wx_utils::{menu_label, post_to_ui, window_geometry};
 use wxdragon::prelude::*;
@@ -44,6 +44,7 @@ const ID_SOUND: i32 = 10_013;
 const ID_RECEIVE: i32 = 10_014;
 const ID_UPDATE: i32 = 10_015;
 const ID_UPDATE_AT_START: i32 = 10_016;
+const ID_SILENCE: i32 = 10_017;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -99,6 +100,8 @@ pub struct State {
     pub dir: PathBuf,
     hub: Arc<Hub>,
     capture: Option<Capture>,
+    /// Keeps the app being sent silent on this computer, if that's turned on.
+    silencer: Option<Silencer>,
     sources: Vec<SourceEntry>,
     speakers: Vec<Speaker>,
     /// How many times a network speaker has been turned on, to tell the attempts apart.
@@ -172,6 +175,7 @@ fn menu_bar() -> MenuBar {
     let source = Menu::builder().build();
     source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
     source.append(ID_SOUND, &menu_label("Sound adjustments...", "Ctrl+E"), "", ItemKind::Normal);
+    source.append(ID_SILENCE, "Silence the source on this computer", "", ItemKind::Check);
     let speakers = Menu::builder().build();
     speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
     speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
@@ -258,6 +262,7 @@ impl App {
                 dir,
                 hub,
                 capture: None,
+                silencer: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
                 attempts: 0,
@@ -285,12 +290,14 @@ impl App {
             window_geometry::WindowGeometry { rect: saved.map(|[x, y, w, h]| Rect::new(x, y, w, h)), maximized },
         );
         app.frame.show(true);
+        app.start_silencer();
         app.refresh_sources();
         app.start_remote();
         app.start_tray();
         app.use_hotkeys(hotkeys_on, false);
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
+            bar.check_item(ID_SILENCE, app.state.borrow().settings.silence_source);
             if update::available() {
                 bar.check_item(ID_UPDATE_AT_START, !app.state.borrow().settings.updates_off);
             }
@@ -301,6 +308,14 @@ impl App {
         }
         app.list.set_focus();
         app
+    }
+
+    /// Starts what silences apps, which first puts back the volume of any left silent last time.
+    fn start_silencer(&self) {
+        match Silencer::start() {
+            Ok(silencer) => self.state.borrow_mut().silencer = Some(silencer),
+            Err(error) => tracing::warn!(%error, "couldn't start what silences the source"),
+        }
     }
 
     /// Starts listening for AirPlay speakers' play, pause and volume buttons.
@@ -644,6 +659,7 @@ impl App {
             }
             ID_SOURCE => self.source.set_focus(),
             ID_SOUND => self.sound_dialog(),
+            ID_SILENCE => self.toggle_silence(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
             ID_VOLUME_UP => self.nudge_volume(5),
@@ -818,7 +834,33 @@ impl App {
 
     // Sources.
 
+    /// Turns silencing the source on this computer on or off.
+    fn toggle_silence(&self) {
+        let on = {
+            let mut state = self.state.borrow_mut();
+            state.settings.silence_source = !state.settings.silence_source;
+            state.settings.silence_source
+        };
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_SILENCE, on);
+        }
+        self.save_settings();
+        self.restart_capture();
+        let is_app = matches!(self.track_source(), TrackSource::App { name, .. } if !audio::is_screen_reader(&name));
+        self.say(match (on, is_app) {
+            (false, _) => "The source will be heard on this computer.",
+            (true, true) => "The source will be silent on this computer while a speaker is on.",
+            (true, false) => {
+                "This source can't be silenced on this computer. Choose an app other than a screen reader."
+            }
+        });
+    }
+
     fn refresh_sources(&self) {
+        // An app opened since may still have its volume turned down from before.
+        if let Some(silencer) = &self.state.borrow().silencer {
+            silencer.tidy();
+        }
         let mut entries =
             vec![SourceEntry { key: "system".into(), label: "All system audio".into(), source: Source::System }];
         match audio::apps() {
@@ -917,7 +959,14 @@ impl App {
             return false;
         };
         let hub = Arc::clone(&self.state.borrow().hub);
-        match Capture::start(source, hub) {
+        let silenced = match self.track_source() {
+            TrackSource::App { name, pid } if !audio::is_screen_reader(&name) => {
+                let state = self.state.borrow();
+                state.silencer.as_ref().filter(|_| state.settings.silence_source).map(|s| s.silence(pid))
+            }
+            _ => None,
+        };
+        match Capture::start_silenced(source, hub, silenced) {
             Ok(capture) => {
                 self.state.borrow_mut().capture = Some(capture);
                 true
@@ -1645,6 +1694,8 @@ impl App {
             on.dedup();
             state.settings.reconnect = on;
             state.capture = None;
+            // Waits until every volume is put back.
+            state.silencer = None;
             std::mem::take(&mut state.speakers)
                 .into_iter()
                 .filter_map(|s| match s.state {

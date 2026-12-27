@@ -31,6 +31,9 @@ impl Default for SpeakerSettings {
 pub struct Settings {
     /// The chosen source: `system`, `app:<program name>` or `input:<device id>`.
     pub source: String,
+    /// Whether an app being sent is silent on this computer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silence_source: bool,
     /// By speaker id.
     pub speakers: BTreeMap<String, SpeakerSettings>,
     /// AirPlay passwords, by speaker id. Saved encrypted for this Windows account.

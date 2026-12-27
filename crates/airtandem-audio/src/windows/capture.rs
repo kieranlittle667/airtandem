@@ -34,7 +34,10 @@ use windows::Win32::{
 };
 use windows_core::{Interface, implement};
 
-use super::{Com, HNS_PER_MS, describe, devices, float_format};
+use super::{
+    Com, HNS_PER_MS, describe, devices, float_format,
+    silence::{Silenced, turn_up},
+};
 use crate::{format::CHANNELS, hub::Hub};
 
 /// Where the audio comes from.
@@ -52,6 +55,8 @@ pub enum Source {
 pub struct Capture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Lets the app be heard on this computer again once the capture has ended.
+    _silenced: Option<Silenced>,
 }
 
 /// An owned event handle.
@@ -160,7 +165,13 @@ fn open(source: &Source) -> windows_core::Result<(IAudioClient, u32)> {
     Ok((client, flags))
 }
 
-fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Result<(), String>>) {
+fn run(
+    source: &Source,
+    hub: &Hub,
+    quiet: Option<&AtomicBool>,
+    stop: &AtomicBool,
+    started: &mpsc::Sender<Result<(), String>>,
+) {
     let _com = Com::init();
     let setup = || -> windows_core::Result<(IAudioClient, IAudioCaptureClient, Event)> {
         let (client, _) = open(source)?;
@@ -217,6 +228,9 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
                 }
                 capture.ReleaseBuffer(frames).is_ok()
             };
+            if let Some(quiet) = quiet {
+                turn_up(&mut samples, quiet);
+            }
             hub.push(&samples);
             if !read {
                 tracing::warn!("the source stopped giving audio");
@@ -231,15 +245,21 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
 impl Capture {
     /// Starts capturing, and returns once the capture is running or has failed.
     pub fn start(source: Source, hub: Arc<Hub>) -> Result<Self, String> {
+        Self::start_silenced(source, hub, None)
+    }
+
+    /// As [`Capture::start`], for an app that's kept silent on this computer until the capture ends.
+    pub fn start_silenced(source: Source, hub: Arc<Hub>, silenced: Option<Silenced>) -> Result<Self, String> {
+        let quiet = silenced.as_ref().map(Silenced::quiet);
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("capture".into())
-            .spawn(move || run(&source, &hub, &stopping, &started))
+            .spawn(move || run(&source, &hub, quiet.as_deref(), &stopping, &started))
             .map_err(|e| e.to_string())?;
         match result.recv() {
-            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread), _silenced: silenced }),
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
