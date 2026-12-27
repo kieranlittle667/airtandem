@@ -36,7 +36,7 @@ use windows_core::{Interface, implement};
 
 use super::{
     Com, HNS_PER_MS, describe, devices, float_format,
-    silence::{Silenced, turn_up},
+    silence::{Quiet, Silenced},
 };
 use crate::{format::CHANNELS, hub::Hub};
 
@@ -168,7 +168,7 @@ fn open(source: &Source) -> windows_core::Result<(IAudioClient, u32)> {
 fn run(
     source: &Source,
     hub: &Hub,
-    quiet: Option<&AtomicBool>,
+    quiet: Option<&Quiet>,
     stop: &AtomicBool,
     started: &mpsc::Sender<Result<(), String>>,
 ) {
@@ -229,7 +229,7 @@ fn run(
                 capture.ReleaseBuffer(frames).is_ok()
             };
             if let Some(quiet) = quiet {
-                turn_up(&mut samples, quiet);
+                quiet.turn_up(&mut samples);
             }
             hub.push(&samples);
             if !read {

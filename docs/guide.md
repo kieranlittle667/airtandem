@@ -74,10 +74,11 @@ To hear an app only on your speakers, choose **Source**, **Silence the source on
 - When you turn off the last speaker or close AirTandem, you hear the app on this computer again. Pause it first if you don't want that.
 - Screen readers are never silenced, even if you choose one as the source.
 - Your speakers on this computer still play if you turn them on in the Speakers list.
+- If you change this while a speaker is on, you'll hear a short gap in the sound.
 
 AirTandem does this by turning the app's volume in Windows almost all the way down, and turning up what it sends by as much. The volume mixer shows the app at 0 meanwhile. If you change it there, the speakers follow and the app is silenced again.
 
-If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, or raise it in the volume mixer.
+If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, within a few seconds of the app being open, or raise it in the volume mixer.
 
 ## Turning speakers on and off
 
