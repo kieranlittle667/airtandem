@@ -5,6 +5,7 @@
 //! Macs, get transient pairing, which works when they're set to let anyone on the network play.
 //! The protocol details follow pyatv and RAOP-Player.
 
+mod nowplaying;
 pub mod pairing;
 pub mod remote;
 mod rtsp;
@@ -58,6 +59,11 @@ impl AirPlayDevice {
     /// Whether it's a Mac, whose AirPlay Receiver settings differ from an Apple TV's.
     pub fn is_mac(&self) -> bool {
         ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
+    }
+
+    /// Whether it's a HomePod, which passes on touches and what Siri hears.
+    fn is_homepod(&self) -> bool {
+        self.model.starts_with("AudioAccessory")
     }
 
     /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1 or 2 forces one, for
@@ -189,6 +195,8 @@ pub struct Metadata {
     pub album: String,
     /// The picture's type, such as image/jpeg, and its bytes.
     pub artwork: Option<(String, Vec<u8>)>,
+    /// Whether it's playing, if that's known.
+    pub playing: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -267,6 +275,7 @@ fn dmap_listing(metadata: &Metadata) -> Vec<u8> {
 enum Command {
     Volume(u8),
     Metadata(Box<Metadata>),
+    Playing(bool),
 }
 
 /// The control connection to one receiver.
@@ -274,6 +283,8 @@ struct Control {
     rtsp: Rtsp,
     version: Version,
     password: Option<String>,
+    /// The session's UUID, for a HomePod that's told what's playing.
+    now_playing: Option<String>,
 }
 
 impl Control {
@@ -315,6 +326,35 @@ impl Control {
             check(&response, "the artwork")?;
         }
         Ok(())
+    }
+
+    /// Introduces AirTandem to a HomePod and says which commands it takes.
+    fn introduce(&mut self) {
+        if let Some(session) = &self.now_playing {
+            let messages = nowplaying::introduction(session, &self.rtsp.dacp_id, &uuid());
+            self.tell(&messages);
+        }
+    }
+
+    /// Tells a HomePod what's playing. Other speakers aren't told this way.
+    fn tell(&mut self, messages: &[plist::Value]) {
+        if self.now_playing.is_none() {
+            return;
+        }
+        for message in messages {
+            let sent = plist_body(message).and_then(|body| {
+                let body = Some(("application/x-apple-binary-plist", body.as_slice()));
+                Ok(self.rtsp.request("POST", Some("/command"), &[], body, None)?)
+            });
+            match sent {
+                Ok(response) if (200..300).contains(&response.status) => {}
+                Ok(response) => debug!("the speaker answered what's playing with {}", response.status),
+                Err(e) => {
+                    debug!("couldn't tell the speaker what's playing: {e}");
+                    return;
+                }
+            }
+        }
     }
 
     /// Checks the speaker is still listening: AirPlay 2 expects feedback, and AirPlay 1 is asked
@@ -366,6 +406,8 @@ struct Setup {
     ports: Ports,
     cipher: Option<AudioCipher>,
     background: Background,
+    /// The session's UUID, for a HomePod.
+    now_playing: Option<String>,
 }
 
 fn parse_transport(header: &str, name: &str) -> Option<u16> {
@@ -423,6 +465,7 @@ fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
         },
         cipher: None,
         background,
+        now_playing: None,
     })
 }
 
@@ -575,16 +618,17 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
     ));
 
     let (mut background, heard) = start_timing(&sockets)?;
+    let session = uuid();
     let mut base = plist::Dictionary::new();
     base.insert("deviceID".into(), rtsp.dacp_id.clone().into());
-    base.insert("sessionUUID".into(), uuid().into());
+    base.insert("sessionUUID".into(), session.as_str().into());
     base.insert("timingPort".into(), u64::from(sockets.timing_port()).into());
     base.insert("timingProtocol".into(), "NTP".into());
     base.insert("isMultiSelectAirPlay".into(), true.into());
     base.insert("groupContainsGroupLeader".into(), false.into());
     base.insert("name".into(), "AirTandem".into());
     // Without this, a HomePod keeps touches and what Siri hears to itself.
-    base.insert("senderSupportsRelay".into(), true.into());
+    base.insert("senderSupportsRelay".into(), device.is_homepod().into());
     base.insert("statsCollectionEnabled".into(), false.into());
     let body = plist_body(&base.into())?;
     let response = rtsp.request("SETUP", None, &[], Some(("application/x-apple-binary-plist", &body)), None)?;
@@ -634,6 +678,7 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
         },
         cipher: Some(AudioCipher::new(&audio_key)),
         background,
+        now_playing: device.is_homepod().then_some(session),
     })
 }
 
@@ -743,7 +788,7 @@ impl Session {
         // The threads and sockets that must outlive the session.
         let mut kept = Vec::new();
         for setup in ready {
-            let Setup { mut rtsp, sockets, heard, ports, cipher, background } = setup;
+            let Setup { mut rtsp, sockets, heard, ports, cipher, background, now_playing } = setup;
             // As pyatv does: the receiver is told to record and where the stream begins, and only
             // then do the clock and the audio start. Audio sent before RECORD is dropped, and a
             // receiver still waiting for the first packet it was promised plays nothing.
@@ -762,7 +807,7 @@ impl Session {
             }
             let control = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
             receivers.push(Receiver { clock, control, ports, cipher, heard });
-            controls.push(Control { rtsp, version, password: password.map(str::to_owned) });
+            controls.push(Control { rtsp, version, password: password.map(str::to_owned), now_playing });
             kept.push((background, sockets));
         }
         let streamer =
@@ -774,6 +819,8 @@ impl Session {
             {
                 warn!("couldn't set the volume: {e}");
             }
+            control.introduce();
+            control.tell(&nowplaying::track(metadata));
             if *metadata != Metadata::default()
                 && let Err(e) = control.set_metadata(metadata, streamer.rtp_time())
             {
@@ -810,6 +857,11 @@ impl Session {
 
     pub fn set_metadata(&self, metadata: Metadata) {
         self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Metadata(Box::new(metadata)));
+    }
+
+    /// Says that the same track has been paused or resumed.
+    pub fn set_playing(&self, playing: bool) {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Playing(playing));
     }
 
     pub fn stop(mut self) {
@@ -851,9 +903,15 @@ fn session_loop(
                 Command::Volume(v) => volume = Some(v),
                 Command::Metadata(metadata) => {
                     for control in &mut controls {
+                        control.tell(&nowplaying::track(&metadata));
                         if let Err(e) = control.set_metadata(&metadata, streamer.rtp_time()) {
                             debug!("the speaker didn't take the track details: {e}");
                         }
+                    }
+                }
+                Command::Playing(playing) => {
+                    for control in &mut controls {
+                        control.tell(&nowplaying::playing(playing));
                     }
                 }
             }

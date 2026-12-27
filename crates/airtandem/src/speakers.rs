@@ -200,6 +200,13 @@ impl Link {
             session.set_metadata(airplay_metadata(track));
         }
     }
+
+    /// Passes on that the track was paused or resumed, to speakers with a use for it.
+    pub fn set_playing(&self, playing: bool) {
+        if let Self::AirPlay(session) = self {
+            session.set_playing(playing);
+        }
+    }
 }
 
 /// Stops a speaker on a thread of its own, so the window doesn't wait for the network.
@@ -318,6 +325,7 @@ fn airplay_metadata(track: &NowPlaying) -> airtandem_airplay::Metadata {
         artist: track.artist.clone(),
         album: track.album.clone(),
         artwork: track.artwork.clone(),
+        playing: track.playing,
     }
 }
 

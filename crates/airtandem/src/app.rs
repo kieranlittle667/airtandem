@@ -1212,6 +1212,8 @@ impl App {
                     // The track may have changed while it was connecting.
                     if state.track != NowPlaying::default() && !state.track.same_track(sent) {
                         link.set_track(&state.track);
+                    } else if let Some(playing) = state.track.playing.filter(|p| sent.playing != Some(*p)) {
+                        link.set_playing(playing);
                     }
                     let speaker = &mut state.speakers[index];
                     speaker.state = Power::On(link);
@@ -1584,6 +1586,14 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.reading_track = false;
             let changed = !track.same_track(&state.track) || !state.track_shown;
+            if !changed && track.playing != state.track.playing {
+                state.track.playing = track.playing;
+                for speaker in &state.speakers {
+                    if let (Power::On(link), Some(playing)) = (&speaker.state, track.playing) {
+                        link.set_playing(playing);
+                    }
+                }
+            }
             if changed {
                 state.track = track.clone();
                 state.track_shown = true;
