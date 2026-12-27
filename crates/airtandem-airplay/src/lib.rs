@@ -23,7 +23,7 @@ use std::{
 use airtandem_audio::Tap;
 use pairing::{HapCipher, derive_key};
 use rtsp::{Response, Rtsp};
-use stream::{AudioCipher, Ports, Sockets, Streamer};
+use stream::{AudioCipher, Ports, Receiver, Sockets, Streamer};
 use tracing::{debug, info, warn};
 
 /// A receiver found on the network.
@@ -43,6 +43,9 @@ pub struct AirPlayDevice {
     /// Whether it only lets in devices signed in to its owner's account, as a Mac does when
     /// AirPlay is allowed for the current user only. Nothing else can pair with it.
     pub owner_only: bool,
+    /// The other HomePod, if this is one of a stereo pair. Each plays its own side of the stereo
+    /// audio both are sent.
+    pub partner: Option<Box<Self>>,
 }
 
 impl AirPlayDevice {
@@ -109,9 +112,42 @@ fn owner_only_ids(found: &[airtandem_mdns::Found]) -> Vec<String> {
     found.iter().filter(|f| f.txt("act") == Some("2")).filter_map(|f| f.txt("deviceid").map(plain_id)).collect()
 }
 
+/// Joins the two HomePods of each stereo pair into one receiver, going by their AirPlay records:
+/// `tsid` is the same for both, and `gpn` is the pair's name. Which one takes the lead, and so gives
+/// the pair its id, mustn't change between searches, so it's the one with the lowest hardware
+/// address.
+fn join_pairs(mut devices: Vec<AirPlayDevice>, records: &[airtandem_mdns::Found]) -> Vec<AirPlayDevice> {
+    let record = |device: &AirPlayDevice| {
+        records.iter().find(|r| r.txt("deviceid").is_some_and(|id| plain_id(id) == plain_id(&device.id)))
+    };
+    let pair_id = |device: &AirPlayDevice| {
+        let id = record(device)?.txt("tsid").filter(|id| !id.is_empty())?;
+        device.model.starts_with("AudioAccessory").then(|| id.to_owned())
+    };
+    devices.sort_by_key(|d| plain_id(&d.id));
+    let ids: Vec<Option<String>> = devices.iter().map(pair_id).collect();
+    let mut joined: Vec<(Option<String>, AirPlayDevice)> = Vec::new();
+    for (device, id) in devices.into_iter().zip(&ids) {
+        let is_pair = id.is_some() && ids.iter().filter(|other| *other == id).count() == 2;
+        match joined.iter_mut().find(|(lead, _)| is_pair && lead == id) {
+            Some((_, lead)) => {
+                let named = |d: &AirPlayDevice| record(d)?.txt("gpn").filter(|n| !n.is_empty()).map(str::to_owned);
+                if let Some(name) = named(lead).or_else(|| named(&device)) {
+                    lead.name = name;
+                }
+                lead.needs_password |= device.needs_password;
+                lead.owner_only |= device.owner_only;
+                lead.partner = Some(Box::new(device));
+            }
+            None => joined.push((id.clone(), device)),
+        }
+    }
+    joined.into_iter().map(|(_, device)| device).collect()
+}
+
 /// Looks for receivers for up to `wait`.
 pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
-    let access = thread::spawn(move || owner_only_ids(&airtandem_mdns::browse("_airplay._tcp.local.", wait)));
+    let records = thread::spawn(move || airtandem_mdns::browse("_airplay._tcp.local.", wait));
     let mut devices: Vec<AirPlayDevice> = airtandem_mdns::browse("_raop._tcp.local.", wait)
         .into_iter()
         .map(|found| {
@@ -131,13 +167,16 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
                 plain_audio: encryption.split(',').any(|e| e.trim() == "0"),
                 airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
                 owner_only: false,
+                partner: None,
             }
         })
         .collect();
-    let owner_only = access.join().unwrap_or_default();
+    let records = records.join().unwrap_or_default();
+    let owner_only = owner_only_ids(&records);
     for device in &mut devices {
         device.owner_only = owner_only.contains(&plain_id(&device.id));
     }
+    let mut devices = join_pairs(devices, &records);
     devices.sort_by_key(|d| d.name.to_lowercase());
     devices
 }
@@ -229,9 +268,9 @@ enum Command {
     Metadata(Box<Metadata>),
 }
 
+/// The control connection to one receiver.
 struct Control {
     rtsp: Rtsp,
-    streamer: Streamer,
     version: Version,
     password: Option<String>,
 }
@@ -255,9 +294,10 @@ impl Control {
         check(&response, "the volume")
     }
 
-    fn set_metadata(&mut self, metadata: &Metadata) -> Result<()> {
+    /// `rtp_time` is when in the stream the track details apply.
+    fn set_metadata(&mut self, metadata: &Metadata, rtp_time: u32) -> Result<()> {
         let mut headers = self.session_headers();
-        headers.push(("RTP-Info", format!("rtptime={}", self.streamer.rtp_time())));
+        headers.push(("RTP-Info", format!("rtptime={rtp_time}")));
         let listing = dmap_listing(metadata);
         let password = self.password.clone();
         let response = self.rtsp.request(
@@ -581,7 +621,38 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
     })
 }
 
-/// Audio streaming to one receiver. Ends when stopped or dropped.
+/// Connects to one receiver. Tries AirPlay 2 or 1 as the receiver suits, then the other if the first
+/// fails.
+fn connect(device: &AirPlayDevice, password: Option<&str>) -> Result<(Setup, Version)> {
+    let mut last = Error::Failed("the speaker couldn't be set up".into());
+    let mut refused = false;
+    for version in device.versions() {
+        let setup = match version {
+            Version::One => setup_one(device, password),
+            Version::Two => setup_two(device),
+        };
+        match setup {
+            Ok(setup) => return Ok((setup, version)),
+            Err(e) => {
+                warn!("AirPlay {} to {} failed: {e}", version.number(), device.name);
+                // A password problem won't go away with the other version.
+                if matches!(e, Error::PasswordNeeded) {
+                    return Err(e);
+                }
+                refused |= matches!(e, Error::PairingNeeded);
+                last = e;
+            }
+        }
+    }
+    // The setting is read when speakers are found, so it may have changed since; that's why the
+    // connection is tried anyway.
+    if refused {
+        return Err(if device.owner_only { Error::OwnerOnly } else { Error::PairingNeeded });
+    }
+    Err(last)
+}
+
+/// Audio streaming to one receiver, or to a stereo pair. Ends when stopped or dropped.
 pub struct Session {
     commands: Arc<Mutex<Vec<Command>>>,
     stop: Arc<AtomicBool>,
@@ -589,14 +660,13 @@ pub struct Session {
     thread: Option<JoinHandle<()>>,
     /// 1 or 2.
     pub version: u8,
-    /// The number this receiver's remote control requests carry.
-    pub active_remote: u32,
+    /// The numbers the remote control requests carry, one for each receiver.
+    pub active_remotes: Vec<u32>,
 }
 
 impl Session {
     /// Connects and starts the audio from `tap`. A volume (0 to 100) is only sent if one is given;
-    /// otherwise the receiver keeps its own. Tries AirPlay 2 or 1
-    /// as the receiver suits, then the other if the first fails.
+    /// otherwise the receiver keeps its own. A stereo pair only starts if both halves can.
     pub fn start(
         device: &AirPlayDevice,
         tap: Tap,
@@ -604,75 +674,70 @@ impl Session {
         metadata: &Metadata,
         password: Option<&str>,
     ) -> Result<Self> {
-        let mut last = Error::Failed("the speaker couldn't be set up".into());
-        let mut refused = false;
-        for version in device.versions() {
-            let setup = match version {
-                Version::One => setup_one(device, password),
-                Version::Two => setup_two(device),
-            };
-            match setup {
-                Ok(setup) => return Self::run(setup, tap, version, volume, metadata, password),
-                Err(e) => {
-                    warn!("AirPlay {} to {} failed: {e}", version.number(), device.name);
-                    // A password problem won't go away with the other version.
-                    if matches!(e, Error::PasswordNeeded) {
-                        return Err(e);
-                    }
-                    refused |= matches!(e, Error::PairingNeeded);
-                    last = e;
-                }
-            }
-        }
-        // The setting is read when speakers are found, so it may have changed since; that's why
-        // the connection is tried anyway.
-        if refused {
-            return Err(if device.owner_only { Error::OwnerOnly } else { Error::PairingNeeded });
-        }
-        Err(last)
+        let ready = match &device.partner {
+            None => vec![connect(device, password)?],
+            // Both at once, so neither waits long for its audio.
+            Some(partner) => thread::scope(|scope| {
+                let other = scope.spawn(|| connect(partner, password));
+                let lead = connect(device, password);
+                let other = other.join().unwrap_or_else(|_| Err("the second speaker couldn't be set up".into()));
+                Ok::<_, Error>(vec![lead?, other?])
+            })?,
+        };
+        Self::run(ready, tap, volume, metadata, password)
     }
 
     fn run(
-        setup: Setup,
+        ready: Vec<(Setup, Version)>,
         tap: Tap,
-        version: Version,
         volume: Option<u8>,
         metadata: &Metadata,
         password: Option<&str>,
     ) -> Result<Self> {
-        let Setup { mut rtsp, sockets, heard, ports, cipher, background } = setup;
-        // As pyatv does: the clock starts now, the receiver is told to record and where the
-        // stream begins, and only then does audio go out. Audio sent before RECORD is dropped,
-        // and a receiver still waiting for the first packet it was promised plays nothing.
-        let (clock, start) = Streamer::prepare(rtsp.session_id);
-        let mut headers: Vec<(&str, String)> = rtsp.session.iter().map(|s| ("Session", s.clone())).collect();
-        headers.push(("Range", "npt=0-".to_owned()));
-        headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
-        let response = rtsp.request("RECORD", None, &headers, None, password)?;
-        check(&response, "playback")?;
-        match rtsp.request("FLUSH", None, &headers, None, password) {
-            Ok(response) if !(200..300).contains(&response.status) => {
-                debug!("the speaker answered FLUSH with {}", response.status);
+        let mut controls = Vec::new();
+        let mut receivers = Vec::new();
+        // The threads and sockets that must outlive the session.
+        let mut kept = Vec::new();
+        for (setup, version) in ready {
+            let Setup { mut rtsp, sockets, heard, ports, cipher, background } = setup;
+            // As pyatv does: the receiver is told to record and where the stream begins, and only
+            // then do the clock and the audio start. Audio sent before RECORD is dropped, and a
+            // receiver still waiting for the first packet it was promised plays nothing.
+            let (clock, start) = Streamer::prepare(rtsp.session_id);
+            let mut headers: Vec<(&str, String)> = rtsp.session.iter().map(|s| ("Session", s.clone())).collect();
+            headers.push(("Range", "npt=0-".to_owned()));
+            headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
+            let response = rtsp.request("RECORD", None, &headers, None, password)?;
+            check(&response, "playback")?;
+            match rtsp.request("FLUSH", None, &headers, None, password) {
+                Ok(response) if !(200..300).contains(&response.status) => {
+                    debug!("the speaker answered FLUSH with {}", response.status);
+                }
+                Ok(_) => {}
+                Err(e) => debug!("FLUSH failed: {e}"),
             }
-            Ok(_) => {}
-            Err(e) => debug!("FLUSH failed: {e}"),
+            let control = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
+            receivers.push(Receiver { clock, control, ports, cipher, heard });
+            controls.push(Control { rtsp, version, password: password.map(str::to_owned) });
+            kept.push((background, sockets));
         }
-        let control_socket = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
-        let streamer = Streamer::start(&clock, tap, control_socket, &ports, cipher, heard)
-            .map_err(|e| Error::Failed(format!("couldn't start the audio: {e}")))?;
-        let active_remote = rtsp.active_remote;
-        let mut control = Control { rtsp, streamer, version, password: password.map(str::to_owned) };
-        if let Some(volume) = volume
-            && let Err(e) = control.set_volume(volume)
-        {
-            warn!("couldn't set the volume: {e}");
+        let streamer =
+            Streamer::start(tap, receivers).map_err(|e| Error::Failed(format!("couldn't start the audio: {e}")))?;
+        let active_remotes = controls.iter().map(|control| control.rtsp.active_remote).collect();
+        let version = controls.first().map_or(0, |control| control.version.number());
+        for control in &mut controls {
+            if let Some(volume) = volume
+                && let Err(e) = control.set_volume(volume)
+            {
+                warn!("couldn't set the volume: {e}");
+            }
+            if *metadata != Metadata::default()
+                && let Err(e) = control.set_metadata(metadata, streamer.rtp_time())
+            {
+                debug!("the speaker didn't take the track details: {e}");
+            }
+            info!("streaming over AirPlay {}", control.version.number());
         }
-        if *metadata != Metadata::default()
-            && let Err(e) = control.set_metadata(metadata)
-        {
-            debug!("the speaker didn't take the track details: {e}");
-        }
-        info!("streaming over AirPlay {}", version.number());
 
         let commands = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -682,14 +747,13 @@ impl Session {
             thread::Builder::new()
                 .name("airplay-session".into())
                 .spawn(move || {
-                    session_loop(control, &commands, &stop, &alive);
+                    session_loop(controls, streamer, &commands, &stop, &alive);
                     // Timing answers and events stop only once the session has been torn down.
-                    drop(background);
-                    drop(sockets);
+                    drop(kept);
                 })
                 .map_err(|e| Error::Failed(e.to_string()))?
         };
-        Ok(Self { commands, stop, alive, thread: Some(thread), version: version.number(), active_remote })
+        Ok(Self { commands, stop, alive, thread: Some(thread), version, active_remotes })
     }
 
     /// Whether the receiver is still taking the audio.
@@ -723,10 +787,18 @@ impl Drop for Session {
     }
 }
 
-fn session_loop(mut control: Control, commands: &Mutex<Vec<Command>>, stop: &AtomicBool, alive: &AtomicBool) {
-    let interval = if control.version == Version::Two { Duration::from_secs(2) } else { Duration::from_secs(5) };
+fn session_loop(
+    mut controls: Vec<Control>,
+    streamer: Streamer,
+    commands: &Mutex<Vec<Command>>,
+    stop: &AtomicBool,
+    alive: &AtomicBool,
+) {
+    let any_two = controls.iter().any(|control| control.version == Version::Two);
+    let interval = if any_two { Duration::from_secs(2) } else { Duration::from_secs(5) };
     let mut last_feedback = Instant::now();
-    let mut unanswered = 0;
+    // How many times in a row each receiver hasn't answered.
+    let mut unanswered = vec![0; controls.len()];
     while !stop.load(Ordering::Acquire) {
         let pending: Vec<Command> = std::mem::take(&mut *commands.lock().unwrap_or_else(PoisonError::into_inner));
         // Only the latest volume matters.
@@ -735,35 +807,44 @@ fn session_loop(mut control: Control, commands: &Mutex<Vec<Command>>, stop: &Ato
             match command {
                 Command::Volume(v) => volume = Some(v),
                 Command::Metadata(metadata) => {
-                    if let Err(e) = control.set_metadata(&metadata) {
-                        debug!("the speaker didn't take the track details: {e}");
+                    for control in &mut controls {
+                        if let Err(e) = control.set_metadata(&metadata, streamer.rtp_time()) {
+                            debug!("the speaker didn't take the track details: {e}");
+                        }
                     }
                 }
             }
         }
-        if let Some(volume) = volume
-            && let Err(e) = control.set_volume(volume)
-        {
-            warn!("couldn't set the volume: {e}");
+        if let Some(volume) = volume {
+            for control in &mut controls {
+                if let Err(e) = control.set_volume(volume) {
+                    warn!("couldn't set the volume: {e}");
+                }
+            }
         }
         if last_feedback.elapsed() >= interval {
             last_feedback = Instant::now();
-            unanswered = if control.keep_alive() { 0 } else { unanswered + 1 };
-            if unanswered >= 2 {
+            for (control, unanswered) in controls.iter_mut().zip(&mut unanswered) {
+                *unanswered = if control.keep_alive() { 0 } else { *unanswered + 1 };
+            }
+            // One half of a pair alone would play only one side of the music, so both stop.
+            if unanswered.iter().any(|count| *count >= 2) {
                 warn!("the speaker closed the connection, so another sender has probably taken over");
                 break;
             }
         }
         // Receivers ask the time every few seconds while they play. One that's stopped asking
         // for 10 seconds has gone, or been taken over.
-        if control.streamer.last_heard().elapsed() > Duration::from_secs(10) {
+        if streamer.last_heard().elapsed() > Duration::from_secs(10) {
             warn!("the speaker stopped asking the time, so it's gone or been taken over");
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    debug!("{} packets sent", control.streamer.packets_sent());
-    control.teardown();
+    debug!("{} packets sent", streamer.packets_sent());
+    for control in &mut controls {
+        control.teardown();
+    }
     alive.store(false, Ordering::Release);
 }
 
@@ -820,6 +901,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stereo_pair_is_one_receiver() {
+        let device = |name: &str, id: &str, model: &str| AirPlayDevice {
+            name: name.into(),
+            id: id.into(),
+            model: model.into(),
+            address: Ipv4Addr::LOCALHOST,
+            port: 7000,
+            needs_password: false,
+            plain_audio: true,
+            airplay2: true,
+            owner_only: false,
+            partner: None,
+        };
+        let record = |id: &str, tsid: &str, gpn: &str| airtandem_mdns::Found {
+            instance: "HomePod".into(),
+            host: "homepod.local.".into(),
+            address: Ipv4Addr::LOCALHOST,
+            port: 7000,
+            txt: [("deviceid", id), ("tsid", tsid), ("gpn", gpn)].map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+        };
+        let mini = "AudioAccessory5,1";
+        let devices = vec![
+            device("Office (2)", "B60000000002", mini),
+            device("Office", "020000000001", mini),
+            device("Kitchen", "030000000003", mini),
+            device("Television", "040000000004", "AppleTV14,1"),
+        ];
+        let records = [
+            record("B6:00:00:00:00:02", "pair", "Office"),
+            record("02:00:00:00:00:01", "pair", "Office"),
+            record("03:00:00:00:00:03", "alone", ""),
+        ];
+        let found = join_pairs(devices.clone(), &records);
+        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Office", "Kitchen", "Television"]);
+        assert_eq!(found[0].id, "020000000001");
+        assert_eq!(found[0].partner.as_ref().map(|p| p.id.as_str()), Some("B60000000002"));
+        assert!(found[1].partner.is_none() && found[2].partner.is_none());
+        // Without their records, or the other half, they're speakers of their own.
+        assert_eq!(join_pairs(devices.clone(), &[]).len(), 4);
+        assert!(join_pairs(devices[..1].to_vec(), &records)[0].partner.is_none());
+    }
+
+    #[test]
     fn apple_tvs_try_airplay_2_first() {
         let device = AirPlayDevice {
             name: "Living Room".into(),
@@ -831,6 +956,7 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
+            partner: None,
         };
         assert_eq!(device.versions(), vec![Version::Two, Version::One]);
         let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };

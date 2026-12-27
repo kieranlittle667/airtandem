@@ -35,6 +35,7 @@ impl Kind {
     fn describe(&self) -> &'static str {
         match self {
             Self::Upnp(_) => "UPnP",
+            Self::AirPlay { device, .. } if device.partner.is_some() => "AirPlay stereo pair",
             Self::AirPlay { .. } => "AirPlay",
             Self::Cast(_) => "Google Cast",
             Self::Local(_) => "this computer",

@@ -86,6 +86,12 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 - **UPnP**: UPnP and DLNA players that don't offer AirPlay.
 - **This computer**: sound devices on this computer, including Bluetooth headphones and speakers that Windows has connected.
 
+### HomePod stereo pairs
+
+Two HomePods set up as a stereo pair in Apple's Home app are listed once, under the pair's name, such as "Office, AirPlay stereo pair, off". Turning the pair on plays the left side on one and the right side on the other, in step. Volume and delay apply to both. To swap left and right, use the pair's audio settings in the Home app.
+
+AirTandem only turns a pair on if it can reach both HomePods. If only one is listed, without the words "stereo pair", check that the other is on, then press F5.
+
 ### AirPlay passwords
 
 If an AirPlay speaker needs a password, AirTandem asks for it the first time you turn the speaker on. Type it and press Enter. AirTandem saves the password in `settings.json`, encrypted so that only your Windows account on this computer can read it. If you copy the settings to another computer or account, AirTandem asks for the password again. If the password changes, AirTandem says the saved one wasn't accepted and asks again.

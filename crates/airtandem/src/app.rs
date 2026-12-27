@@ -487,12 +487,9 @@ impl App {
 
     /// A button pressed on an AirPlay speaker.
     fn remote_command(&self, command: RemoteCommand, remote: u32) {
-        let index = self
-            .state
-            .borrow()
-            .speakers
-            .iter()
-            .position(|s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remote == remote));
+        let index = self.state.borrow().speakers.iter().position(
+            |s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remotes.contains(&remote)),
+        );
         let Some(index) = index else { return };
         let media = match command {
             RemoteCommand::PlayPause => MediaCommand::PlayPause,
@@ -1404,9 +1401,11 @@ impl App {
                 .speakers
                 .iter()
                 .filter_map(|s| match &s.state {
-                    Power::On(Link::AirPlay(session)) => Some(session.active_remote),
+                    Power::On(Link::AirPlay(session)) => Some(&session.active_remotes),
                     _ => None,
                 })
+                .flatten()
+                .copied()
                 .collect();
             *state.remotes.lock().unwrap_or_else(PoisonError::into_inner) = on;
         }
