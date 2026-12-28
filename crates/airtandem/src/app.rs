@@ -1328,7 +1328,9 @@ impl App {
                 self.stop_capture_if_idle();
                 match error {
                     ConnectError::Password => self.ask_password(index, &name),
-                    ConnectError::Refused { mac, owner_only } => self.alert(&refused_message(&name, mac, owner_only)),
+                    ConnectError::Refused { mac, apple_tv, owner_only } => {
+                        self.alert(&refused_message(&name, mac, apple_tv, owner_only));
+                    }
                     ConnectError::Failed(error) => self.say(&format!("Couldn't connect to {name}: {error}")),
                 }
             }
@@ -1819,7 +1821,15 @@ fn tray_icon() -> Option<Bitmap> {
 
 /// What to tell someone whose AirPlay speaker won't let AirTandem play, and which setting to
 /// change.
-fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
+fn refused_message(name: &str, mac: bool, apple_tv: bool, owner_only: bool) -> String {
+    if apple_tv && !owner_only {
+        // Many want this even when they let anyone on the network play.
+        return format!(
+            "{name} only accepts AirPlay from devices it has paired with, using a code shown on the TV. AirTandem \
+             can't pair with a code yet.\n\nOn the Apple TV, open Settings, choose AirPlay and HomeKit, and check that \
+             Allow Access is set to Anyone on the Same Network. If it already is, AirTandem can't play to {name}."
+        );
+    }
     let why = if owner_only {
         format!(
             "{name} only accepts AirPlay from devices signed in to the same Apple Account, so AirTandem can't play to it."
@@ -1831,8 +1841,7 @@ fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
         "On the Mac, open System Settings, choose General, then AirDrop & Handoff, and set \"Allow AirPlay for\" \
          to \"Anyone on the Same Network\" or \"Everyone\"."
     } else {
-        "In the speaker's AirPlay settings, allow anyone on the same network to play. On an Apple TV, this is \
-         Allow Access in Settings, AirPlay and HomeKit."
+        "In the speaker's AirPlay settings, allow anyone on the same network to play."
     };
     format!("{why}\n\n{fix} Then turn {name} on again.")
 }
@@ -1841,7 +1850,17 @@ fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Kind, Source, SourceEntry, Speaker, audio, source_index, source_refresh};
+    use super::{Kind, Source, SourceEntry, Speaker, audio, refused_message, source_index, source_refresh};
+
+    #[test]
+    fn an_apple_tv_that_wants_a_code_isnt_blamed_on_its_setting() {
+        let message = refused_message("Living Room", false, true, false);
+        assert!(message.contains("a code shown on the TV"));
+        assert!(message.ends_with("If it already is, AirTandem can't play to Living Room."));
+        // Others are still told what to change.
+        assert!(refused_message("Studio", true, false, true).contains("Allow AirPlay for"));
+        assert!(refused_message("Kitchen", false, false, false).ends_with("Then turn Kitchen on again."));
+    }
 
     fn entry(key: &str, source: Source) -> SourceEntry {
         SourceEntry { key: key.into(), label: key.into(), source }

@@ -65,6 +65,10 @@ impl AirPlayDevice {
         ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
     }
 
+    pub fn is_apple_tv(&self) -> bool {
+        self.model.starts_with("AppleTV")
+    }
+
     /// Whether it's a HomePod, which passes on touches and what Siri hears.
     fn is_homepod(&self) -> bool {
         self.model.starts_with("AudioAccessory")

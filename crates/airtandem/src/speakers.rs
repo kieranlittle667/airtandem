@@ -464,6 +464,7 @@ pub enum ConnectError {
     /// it only takes it from devices signed in to its owner's account.
     Refused {
         mac: bool,
+        apple_tv: bool,
         owner_only: bool,
     },
     Failed(String),
@@ -496,7 +497,11 @@ pub fn connect(
                         airtandem_airplay::Error::OwnerOnly => Some(true),
                         _ => None,
                     }
-                    .map(|owner_only| ConnectError::Refused { mac: device.is_mac(), owner_only });
+                    .map(|owner_only| ConnectError::Refused {
+                        mac: device.is_mac(),
+                        apple_tv: device.is_apple_tv(),
+                        owner_only,
+                    });
                     let failed = |reason: String| refused.unwrap_or(ConnectError::Failed(reason));
                     let Some(renderer) = fallback else { return Err(failed(error.to_string())) };
                     tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
