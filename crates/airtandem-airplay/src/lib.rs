@@ -5,6 +5,7 @@
 //! Macs, get transient pairing, which works when they're set to let anyone on the network play.
 //! The protocol details follow pyatv and RAOP-Player.
 
+mod nowplaying;
 pub mod pairing;
 mod ptp;
 pub mod remote;
@@ -23,6 +24,7 @@ use std::{
 
 use airtandem_audio::Tap;
 use pairing::{HapCipher, derive_key};
+use remote::RemoteCommand;
 use rtsp::{Response, Rtsp};
 use stream::{AudioCipher, Ports, Receiver, Sockets, Streamer};
 use tracing::{debug, info, warn};
@@ -61,6 +63,11 @@ impl AirPlayDevice {
     /// Whether it's a Mac, whose AirPlay Receiver settings differ from an Apple TV's.
     pub fn is_mac(&self) -> bool {
         ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
+    }
+
+    /// Whether it's a HomePod, which passes on touches and what Siri hears.
+    fn is_homepod(&self) -> bool {
+        self.model.starts_with("AudioAccessory")
     }
 
     /// Whether it's one of the newer Sonos speakers. They accept AirPlay 1, and AirPlay 2 without
@@ -220,6 +227,8 @@ pub struct Metadata {
     pub album: String,
     /// The picture's type, such as image/jpeg, and its bytes.
     pub artwork: Option<(String, Vec<u8>)>,
+    /// Whether it's playing, if that's known.
+    pub playing: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -303,6 +312,7 @@ fn dmap_listing(metadata: &Metadata) -> Vec<u8> {
 enum Command {
     Volume(u8),
     Metadata(Box<Metadata>),
+    Playing(bool),
 }
 
 /// The control connection to one receiver.
@@ -310,6 +320,8 @@ struct Control {
     rtsp: Rtsp,
     version: Version,
     password: Option<String>,
+    /// The session's UUID, for a HomePod that's told what's playing.
+    now_playing: Option<String>,
 }
 
 impl Control {
@@ -351,6 +363,35 @@ impl Control {
             check(&response, "the artwork")?;
         }
         Ok(())
+    }
+
+    /// Introduces AirTandem to a HomePod and says which commands it takes.
+    fn introduce(&mut self) {
+        if let Some(session) = &self.now_playing {
+            let messages = nowplaying::introduction(session, &self.rtsp.dacp_id, &uuid());
+            self.tell(&messages);
+        }
+    }
+
+    /// Tells a HomePod what's playing. Other speakers aren't told this way.
+    fn tell(&mut self, messages: &[plist::Value]) {
+        if self.now_playing.is_none() {
+            return;
+        }
+        for message in messages {
+            let sent = plist_body(message).and_then(|body| {
+                let body = Some(("application/x-apple-binary-plist", body.as_slice()));
+                Ok(self.rtsp.request("POST", Some("/command"), &[], body, None)?)
+            });
+            match sent {
+                Ok(response) if (200..300).contains(&response.status) => {}
+                Ok(response) => debug!("the speaker answered what's playing with {}", response.status),
+                Err(e) => {
+                    debug!("couldn't tell the speaker what's playing: {e}");
+                    return;
+                }
+            }
+        }
     }
 
     /// Checks the speaker is still listening: AirPlay 2 expects feedback, and AirPlay 1 is asked
@@ -404,6 +445,8 @@ struct Setup {
     ports: Ports,
     cipher: Option<AudioCipher>,
     background: Background,
+    /// The session's UUID, for a HomePod.
+    now_playing: Option<String>,
 }
 
 fn parse_transport(header: &str, name: &str) -> Option<u16> {
@@ -461,6 +504,7 @@ fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
         },
         cipher: None,
         background,
+        now_playing: None,
     })
 }
 
@@ -488,17 +532,19 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
-/// The largest event a receiver may send. Nothing is done with them, so this is plenty.
+/// The largest event a receiver may send. The ones that matter are far smaller.
 const MAX_EVENT: usize = 1024 * 1024;
 
-/// The connection an AirPlay 2 receiver sends events over. It only needs polite answers.
+/// The connection an AirPlay 2 receiver sends events over, such as a touch on a HomePod. Every
+/// event needs a polite answer.
 struct EventChannel {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl EventChannel {
-    fn open(address: SocketAddr, shared: &[u8]) -> Result<Self> {
+    /// Commands are passed on as coming from the session numbered `remote`.
+    fn open(address: SocketAddr, shared: &[u8], remote: u32) -> Result<Self> {
         // Some receivers open the port a moment after saying where it is.
         let mut stream = None;
         for _ in 0..5 {
@@ -519,7 +565,8 @@ impl EventChannel {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
-        let thread = thread::spawn(move || answer_events(stream, cipher, &stopping));
+        let thread =
+            thread::spawn(move || answer_events(stream, cipher, &stopping, |command| remote::deliver(command, remote)));
         Ok(Self { stop, thread: Some(thread) })
     }
 }
@@ -540,7 +587,7 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
-fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool) {
+fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool, act: impl Fn(RemoteCommand)) {
     use std::io::{Read, Write};
     let mut received = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -551,7 +598,13 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(_) => return,
         };
-        let Ok(opened) = cipher.decrypt(&chunk[..count]) else { return };
+        let opened = match cipher.decrypt(&chunk[..count]) {
+            Ok(opened) => opened,
+            Err(error) => {
+                warn!("stopped reading a speaker's events: {error}");
+                return;
+            }
+        };
         received.extend(opened);
         while let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&received[..end]).into_owned();
@@ -562,12 +615,16 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             if received.len() < end + 4 + length {
                 break;
             }
+            let command = RemoteCommand::from_event(&received[end + 4..end + 4 + length]);
             received.drain(..end + 4 + length);
             let cseq = header_value(&head, "cseq").unwrap_or_default();
             debug!("speaker event: {} ({length} bytes)", head.lines().next().unwrap_or_default());
             let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
             if stream.write_all(&cipher.encrypt(reply.as_bytes())).is_err() {
                 return;
+            }
+            if let Some(command) = command {
+                act(command);
             }
         }
     }
@@ -617,8 +674,9 @@ fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
     ));
 
     let (mut background, heard) = start_timing(&sockets)?;
+    let session = uuid();
     let mut base = plist::Dictionary::new();
-    base.insert("sessionUUID".into(), uuid().into());
+    base.insert("sessionUUID".into(), session.as_str().into());
     if let Some(clock) = &clock {
         let peer = timing_peer(clock, rtsp.local);
         base.insert("deviceID".into(), clock.mac.clone().into());
@@ -635,14 +693,16 @@ fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
     base.insert("isMultiSelectAirPlay".into(), true.into());
     base.insert("groupContainsGroupLeader".into(), false.into());
     base.insert("name".into(), "AirTandem".into());
-    base.insert("senderSupportsRelay".into(), false.into());
+    // Without this, a HomePod keeps touches and what Siri hears to itself.
+    base.insert("senderSupportsRelay".into(), device.is_homepod().into());
     base.insert("statsCollectionEnabled".into(), false.into());
     let body = plist_body(&base.into())?;
     let response = rtsp.request("SETUP", None, &[], Some(("application/x-apple-binary-plist", &body)), None)?;
     check(&response, "the session")?;
     let reply = plist_reply(&response)?;
     let event_port = integer(&reply, "eventPort").ok_or("the speaker didn't give an event port")?;
-    background.events = Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared)?);
+    background.events =
+        Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared, rtsp.active_remote)?);
     if let Some(clock) = &clock {
         background.following = Some(clock.follow(device.address.into()));
         // With PTP the session starts before the stream is set up, then the speaker is told who
@@ -694,6 +754,7 @@ fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
         },
         cipher: Some(AudioCipher::new(&audio_key)),
         background,
+        now_playing: device.is_homepod().then_some(session),
     })
 }
 
@@ -804,7 +865,7 @@ impl Session {
         // The threads and sockets that must outlive the session.
         let mut kept = Vec::new();
         for setup in ready {
-            let Setup { mut rtsp, sockets, heard, ports, cipher, background } = setup;
+            let Setup { mut rtsp, sockets, heard, ports, cipher, background, now_playing } = setup;
             // As pyatv does: the receiver is told to record and where the stream begins, and only
             // then do the clock and the audio start. Audio sent before RECORD is dropped, and a
             // receiver still waiting for the first packet it was promised plays nothing.
@@ -827,7 +888,7 @@ impl Session {
             }
             let control = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
             receivers.push(Receiver { clock, control, ports, cipher, ptp_clock, heard });
-            controls.push(Control { rtsp, version, password: password.map(str::to_owned) });
+            controls.push(Control { rtsp, version, password: password.map(str::to_owned), now_playing });
             kept.push((background, sockets));
         }
         let streamer =
@@ -839,6 +900,8 @@ impl Session {
             {
                 warn!("couldn't set the volume: {e}");
             }
+            control.introduce();
+            control.tell(&nowplaying::track(metadata));
             if *metadata != Metadata::default()
                 && let Err(e) = control.set_metadata(metadata, streamer.rtp_time())
             {
@@ -877,6 +940,11 @@ impl Session {
 
     pub fn set_metadata(&self, metadata: Metadata) {
         self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Metadata(Box::new(metadata)));
+    }
+
+    /// Says that the same track has been paused or resumed.
+    pub fn set_playing(&self, playing: bool) {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner).push(Command::Playing(playing));
     }
 
     pub fn stop(mut self) {
@@ -919,9 +987,15 @@ fn session_loop(
                 Command::Volume(v) => volume = Some(v),
                 Command::Metadata(metadata) => {
                     for control in &mut controls {
+                        control.tell(&nowplaying::track(&metadata));
                         if let Err(e) = control.set_metadata(&metadata, streamer.rtp_time()) {
                             debug!("the speaker didn't take the track details: {e}");
                         }
+                    }
+                }
+                Command::Playing(playing) => {
+                    for control in &mut controls {
+                        control.tell(&nowplaying::playing(playing));
                     }
                 }
             }
@@ -1155,6 +1229,63 @@ mod tests {
         let gone = device(1, mini, true);
         assert!(set_up_together(&[&lead, &gone], Version::One, None).is_err());
         assert!(first.1.lock().unwrap().iter().any(|line| line.starts_with("TEARDOWN")));
+    }
+
+    #[test]
+    fn a_touch_on_the_speaker_arrives_as_a_command() {
+        use std::io::{Read, Write};
+        let event = |kind: &str, code: Option<&str>, number: Option<&str>| {
+            let mut event = plist::Dictionary::new();
+            event.insert("type".into(), kind.into());
+            if let Some(code) = code {
+                event.insert("value".into(), code.into());
+            }
+            if let Some(number) = number {
+                event.insert("modernMediaRemoteCommand".into(), number.into());
+            }
+            // Real ones are long enough to need more than one encrypted frame.
+            event.insert("params".into(), "x".repeat(1200).into());
+            let body = plist_body(&event.into()).unwrap();
+            let head = format!("POST /command RTSP/1.0\r\nCSeq: 7\r\nContent-Length: {}\r\n\r\n", body.len());
+            [head.into_bytes(), body].concat()
+        };
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut speaker, _) = listener.accept().unwrap();
+        let mut cipher = HapCipher::new(&[1; 32], &[2; 32]);
+        let commands = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (commands, stop) = (&commands, &stop);
+            let reading = scope.spawn(move || {
+                let cipher = HapCipher::new(&[2; 32], &[1; 32]);
+                answer_events(ours, cipher, stop, |command| commands.lock().unwrap().push(command));
+            });
+            let events = [
+                event("sendMediaRemoteCommand", Some("plps"), Some("2")),
+                event("updateInfo", None, None),
+                event("sendMediaRemoteCommand", Some("dvlc"), None),
+                event("sendMediaRemoteCommand", None, Some("1")),
+                event("sendMediaRemoteCommand", Some("nitm"), None),
+            ];
+            for event in events {
+                for piece in cipher.encrypt(&event).chunks(700) {
+                    speaker.write_all(piece).unwrap();
+                }
+                let mut reply = Vec::new();
+                let mut chunk = [0; 512];
+                while !reply.ends_with(b"\r\n\r\n") {
+                    let count = speaker.read(&mut chunk).unwrap();
+                    assert!(count > 0, "hung up");
+                    reply.extend(cipher.decrypt(&chunk[..count]).unwrap());
+                }
+                assert!(reply.starts_with(b"RTSP/1.0 200 OK\r\nCSeq: 7"));
+            }
+            drop(speaker);
+            reading.join().unwrap();
+        });
+        let expected = [RemoteCommand::PlayPause, RemoteCommand::Pause, RemoteCommand::Next];
+        assert_eq!(*commands.lock().unwrap(), expected);
     }
 
     fn port_id(port: u16) -> String {

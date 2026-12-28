@@ -1,12 +1,13 @@
 //! Remote control from AirPlay receivers. A receiver's play, pause and skip buttons, and its
 //! volume buttons, send requests to the sender over DACP: plain HTTP to a server the sender
 //! announces as `iTunes_Ctrl_<id>._dacp._tcp`, naming the session in an `Active-Remote` header.
+//! An AirPlay 2 receiver, such as a HomePod, sends them over its event channel instead.
 
 use std::{
     io::{Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -55,6 +56,29 @@ impl RemoteCommand {
             _ => return None,
         })
     }
+
+    /// The command in the body of an AirPlay 2 event, if it holds one: a four letter code, a
+    /// MediaRemote number, or both.
+    pub(crate) fn from_event(body: &[u8]) -> Option<Self> {
+        let event: plist::Dictionary = plist::from_bytes(body).ok()?;
+        if event.get("type")?.as_string()? != "sendMediaRemoteCommand" {
+            return None;
+        }
+        let code = event.get("value").and_then(plist::Value::as_string);
+        let number = event
+            .get("modernMediaRemoteCommand")
+            .and_then(|n| n.as_unsigned_integer().or_else(|| n.as_string()?.parse().ok()));
+        debug!(?code, ?number, "command from a speaker");
+        Some(match (code, number) {
+            (Some("plps"), _) | (None, Some(2)) => Self::PlayPause,
+            (Some("play" | "plrs"), _) | (None, Some(0)) => Self::Play,
+            (Some("paus" | "dpua"), _) | (None, Some(1)) => Self::Pause,
+            (Some("stop"), _) | (None, Some(3)) => Self::Stop,
+            (Some("nitm"), _) | (None, Some(4)) => Self::Next,
+            (Some("pitm"), _) | (None, Some(5)) => Self::Previous,
+            _ => return None,
+        })
+    }
 }
 
 /// The DACP id this run of AirTandem gives every receiver, as 16 hex digits.
@@ -70,6 +94,17 @@ pub fn dacp_id() -> &'static str {
 /// Takes a command and the session's `Active-Remote` number. Returns whether it was a session
 /// it knows.
 pub type Handler = Arc<dyn Fn(RemoteCommand, u32) -> bool + Send + Sync>;
+
+/// What takes commands while a [`Remote`] is running.
+static HANDLER: Mutex<Option<Handler>> = Mutex::new(None);
+
+/// Passes on a command that came over a session's own connection.
+pub(crate) fn deliver(command: RemoteCommand, remote: u32) {
+    let handler = HANDLER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(handler) = handler {
+        handler(command, remote);
+    }
+}
 
 /// The server receivers send commands to. Stops when dropped.
 pub struct Remote {
@@ -89,6 +124,7 @@ impl Remote {
             port,
             &[("txtvers", "1"), ("Ver", "131073"), ("DbId", dacp_id()), ("OSsi", "0x1F5")],
         );
+        *HANDLER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&handler));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new().name("airplay-remote".into()).spawn(move || {
@@ -105,6 +141,7 @@ impl Remote {
 
 impl Drop for Remote {
     fn drop(&mut self) {
+        *HANDLER.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
