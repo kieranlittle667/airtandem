@@ -195,6 +195,11 @@ fn volume_db(volume: u8) -> f32 {
     if volume == 0 { -144.0 } else { -30.0 + 30.0 * f32::from(volume.min(100)) / 100.0 }
 }
 
+/// The volume from 0 to 100 for one in decibels.
+fn volume_from_db(db: f32) -> u8 {
+    ((db + 30.0) / 30.0 * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
 fn check(response: &Response, what: &str) -> Result<()> {
     match response.status {
         200..=299 => Ok(()),
@@ -783,6 +788,7 @@ mod tests {
         assert_eq!(volume_db(0), -144.0);
         assert_eq!(volume_db(100), 0.0);
         assert_eq!(volume_db(50), -15.0);
+        assert!((0..=100).all(|volume| volume_from_db(volume_db(volume)) == volume));
     }
 
     #[test]

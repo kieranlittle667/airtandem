@@ -501,7 +501,7 @@ impl App {
             RemoteCommand::Stop => MediaCommand::Stop,
             RemoteCommand::Next => MediaCommand::Next,
             RemoteCommand::Previous => MediaCommand::Previous,
-            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Mute => {
+            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Volume(_) | RemoteCommand::Mute => {
                 let (id, current) = {
                     let state = self.state.borrow();
                     let id = state.speakers[index].id.clone();
@@ -513,6 +513,9 @@ impl App {
                     // The speaker's mute button turns it off and on again.
                     (RemoteCommand::Mute, _) if unmute.is_some() => unmute.unwrap_or(0),
                     (RemoteCommand::Mute, Some(current)) if current > 0 => 0,
+                    // Already here, such as when the speaker repeats what it was just sent.
+                    (RemoteCommand::Volume(volume), Some(current)) if volume == current => return,
+                    (RemoteCommand::Volume(volume), _) => volume,
                     (RemoteCommand::VolumeUp, Some(current)) => current.saturating_add(5).min(100),
                     (RemoteCommand::VolumeDown, Some(current)) => current.saturating_sub(5),
                     // Without a volume to step from, a guess could be far louder than now.
