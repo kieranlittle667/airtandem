@@ -1050,6 +1050,8 @@ impl App {
     /// Takes in the speakers a search found: this computer's devices, or the network's.
     fn found(&self, network: Option<Vec<Kind>>, local: Vec<audio::Device>) {
         let finished = network.is_some();
+        // Read before the speakers change, as the list only knows which row is selected.
+        let selected = self.selected_id();
         let (count, replaced) = {
             let mut guard = self.state.borrow_mut();
             let state = &mut *guard;
@@ -1078,7 +1080,7 @@ impl App {
             }
             (state.speakers.len(), replaced)
         };
-        self.refresh_rows();
+        self.refresh_rows(selected.as_deref());
         self.restart_as_pairs(replaced);
         self.reconnect_found();
         if finished {
@@ -1167,12 +1169,12 @@ impl App {
         Some(speaker.row(&state.settings.speaker(&speaker.id), has_password))
     }
 
-    fn refresh_rows(&self) {
-        let selected_id = self.selected_id();
+    /// Rewrites the whole list, then selects the speaker that was selected before, if it's still there.
+    fn refresh_rows(&self, selected: Option<&str>) {
         let rows: Vec<String> = (0..self.state.borrow().speakers.len()).filter_map(|i| self.row(i)).collect();
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
         self.list.set_items(&refs);
-        let index = selected_id.and_then(|id| self.index_of(&id)).unwrap_or(0);
+        let index = selected.and_then(|id| speakers::position(&self.state.borrow().speakers, id)).unwrap_or(0);
         if !rows.is_empty() {
             self.list.set_selection(index as u32, true);
         }
