@@ -8,6 +8,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Getting started](#getting-started)
 - [The main window](#the-main-window)
 - [Choosing what to send](#choosing-what-to-send)
+- [Silencing the source on this computer](#silencing-the-source-on-this-computer)
 - [Turning speakers on and off](#turning-speakers-on-and-off)
 - [Kinds of speaker](#kinds-of-speaker)
 - [What's playing](#whats-playing)
@@ -65,6 +66,20 @@ If a refresh can't find your selected app or input, AirTandem pauses streaming a
 
 To choose a different source, press **Ctrl+L**. Each arrow key changes the source immediately. Press **Ctrl+Shift+T** to turn off all speakers before browsing if you want to avoid sharing other sounds.
 
+## Silencing the source on this computer
+
+To hear an app only on your speakers, choose **Source**, **Silence the source on this computer**. While a speaker is on, the app is silent on this computer and everything else, such as your screen reader, is heard as usual. This is off by default, and AirTandem remembers it.
+
+- It only works when an app is the source. All system audio and inputs aren't affected.
+- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. Pause it first if you don't want that.
+- Screen readers are never silenced, even if you choose one as the source.
+- Your speakers on this computer still play if you turn them on in the Speakers list.
+- If you change this while a speaker is on, you'll hear a short gap in the sound.
+
+AirTandem does this by turning the app's volume in Windows almost all the way down, and turning up what it sends by as much. The volume mixer shows the app at 0 meanwhile. If you change it there, the speakers follow and the app is silenced again.
+
+If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, within a few seconds of the app being open, or raise it in the volume mixer.
+
 ## Turning speakers on and off
 
 In the Speakers list, press Space or Enter to turn the selected speaker on or off. Ctrl+T does the same from anywhere in the window. Double-clicking a speaker also works.
@@ -104,7 +119,7 @@ A Mac set to Current User only accepts devices signed in to the same Apple Accou
 
 ## What's playing
 
-AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on.
+AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on. Google Cast devices keep showing that track, as Google's receiver can't change it without interrupting the sound. To update it, turn the device off and on again.
 
 AirTandem can read what's playing from:
 
@@ -256,7 +271,9 @@ Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F
 
 ### I hear the app on this computer as well as the speakers
 
-AirTandem can't mute an app on this computer while it's being sent. Muting it in Windows would silence what goes to the speakers too. AirTandem still captures an app whichever output device it plays on, though, so if you have an output you don't listen to, you can send the app there:
+Choose the app as the source, then tick **Silence the source on this computer** in the **Source** menu. See [Silencing the source on this computer](#silencing-the-source-on-this-computer). Don't mute the app in Windows, as that silences the speakers too.
+
+If that doesn't work for an app, and you have an output you don't listen to, you can send the app there instead. AirTandem captures an app whichever output device it plays on:
 
 1. Press **Windows+R**, type `ms-settings:apps-volume` and press **Enter** to open the volume mixer in Settings.
 2. Find the app in the list of apps and expand it.
@@ -293,7 +310,7 @@ Reproduce the problem, then exit and start AirTandem normally to return to the u
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
 - Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs) for the setting to change.
-- AirTandem can't mute an app on this computer while sending it. See [I hear the app on this computer as well as the speakers](#i-hear-the-app-on-this-computer-as-well-as-the-speakers) for a workaround.
+- AirTandem can silence an app on this computer while sending it, but not all system audio, inputs or screen readers.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.

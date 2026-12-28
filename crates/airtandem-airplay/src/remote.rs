@@ -42,7 +42,9 @@ impl RemoteCommand {
         }
         let name = request.split(['?', '/']).next()?;
         Some(match name {
-            "playpause" => Self::PlayPause,
+            // Sonos speakers using AirPlay 2 send the second for a tap. They aren't told when the
+            // source is paused somewhere else, so it may need to resume it instead.
+            "playpause" | "discrete-pause" => Self::PlayPause,
             "play" | "playresume" => Self::Play,
             "pause" => Self::Pause,
             "stop" => Self::Stop,
@@ -188,12 +190,12 @@ fn answer(mut stream: TcpStream, from: IpAddr, handler: &Handler) {
     let text = String::from_utf8_lossy(&head);
     let status = match parse_request(&text) {
         Some((command, remote)) if is_local(from) && handler(command, remote) => {
-            debug!(?command, "remote control from a speaker");
+            debug!(?command, %from, "remote control from a speaker");
             "204 No Content"
         }
         Some(_) => "403 Forbidden",
         None => {
-            debug!(request = text.lines().next(), "a speaker asked for something unknown");
+            debug!(request = text.lines().next(), %from, "a speaker asked for something unknown");
             "400 Bad Request"
         }
     };
@@ -209,6 +211,8 @@ mod tests {
     fn requests_are_read() {
         let head = "GET /ctrl-int/1/nextitem HTTP/1.1\r\nHost: x\r\nActive-Remote: 1986535575\r\n\r\n";
         assert_eq!(parse_request(head), Some((RemoteCommand::Next, 1_986_535_575)));
+        let tap = "GET /ctrl-int/1/discrete-pause HTTP/1.1\r\nActive-Remote: 1\r\n\r\n";
+        assert_eq!(parse_request(tap), Some((RemoteCommand::PlayPause, 1)));
         let volume = |db: &str| {
             parse_request(&format!(
                 "GET /ctrl-int/1/setproperty?dmcp.device-volume={db} HTTP/1.1\r\nActive-Remote: 1\r\n\r\n"
