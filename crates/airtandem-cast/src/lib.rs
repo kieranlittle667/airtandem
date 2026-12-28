@@ -22,6 +22,7 @@ use std::{
 
 use native_tls::{TlsConnector, TlsStream};
 use serde_json::{Value, json};
+use tracing::debug;
 
 use crate::message::Message;
 
@@ -100,6 +101,30 @@ impl From<io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Describes our stream to the device.
+fn media(url: &str, content_type: &str, metadata: &Metadata) -> Value {
+    let mut shown = json!({
+        "metadataType": 3,
+        "title": metadata.title,
+        "artist": metadata.artist,
+        "albumName": metadata.album,
+    });
+    if let Some(image) = &metadata.image_url {
+        shown["images"] = json!([{ "url": image }]);
+    }
+    json!({"contentId": url, "contentType": content_type, "streamType": "LIVE", "metadata": shown})
+}
+
+/// The number of the queue entry playing, if this is about our stream. A stream loaded by itself
+/// is still a queue of one.
+fn queue_item(payload: &Value, ours: Option<i64>) -> Option<i64> {
+    let status = payload["status"].as_array()?.first()?;
+    if status["mediaSessionId"].as_i64() != ours {
+        return None;
+    }
+    status["currentItemId"].as_i64()
+}
 
 /// A message for the connection thread to send: where to, which namespace, and the payload.
 type Outgoing = (String, &'static str, Value);
@@ -244,8 +269,11 @@ fn has_ended(payload: &Value, ours: Option<i64>, url: &str) -> bool {
 /// A stream playing on one Cast device.
 pub struct Session {
     url: String,
+    content_type: String,
     /// The number the device gave our stream.
     media: Option<i64>,
+    /// Its number in the device's queue.
+    item: Mutex<Option<i64>>,
     outgoing: Sender<Outgoing>,
     transport: String,
     session_id: String,
@@ -299,7 +327,9 @@ impl Session {
         }
         let mut session = Self {
             url: url.to_owned(),
+            content_type: content_type.to_owned(),
             media: None,
+            item: Mutex::new(None),
             outgoing,
             transport: String::new(),
             session_id: String::new(),
@@ -329,15 +359,6 @@ impl Session {
         session.session_id = app["sessionId"].as_str().unwrap_or_default().to_owned();
         session.send(&session.transport, NS_CONNECTION, json!({"type": "CONNECT"}))?;
 
-        let mut media_metadata = json!({
-            "metadataType": 3,
-            "title": metadata.title,
-            "artist": metadata.artist,
-            "albumName": metadata.album,
-        });
-        if let Some(image) = &metadata.image_url {
-            media_metadata["images"] = json!([{ "url": image }]);
-        }
         let request = session.next_request();
         session.send(
             &session.transport,
@@ -346,21 +367,18 @@ impl Session {
                 "type": "LOAD",
                 "requestId": request,
                 "autoplay": true,
-                "media": {
-                    "contentId": url,
-                    "contentType": content_type,
-                    "streamType": "LIVE",
-                    "metadata": media_metadata,
-                },
+                "media": media(url, content_type, metadata),
             }),
         )?;
+        let mut answer = Value::Null;
         session.media = session.wait_for(|kind, payload| match kind {
             "LOAD_FAILED" | "LOAD_CANCELLED" | "INVALID_REQUEST" => {
                 Some(Err(Error::Refused(format!("it couldn't load the stream ({kind})"))))
             }
-            "MEDIA_STATUS" => load_answer(payload, request, url),
+            "MEDIA_STATUS" => load_answer(payload, request, url).inspect(|_| answer = payload.clone()),
             _ => None,
         })??;
+        session.item = Mutex::new(queue_item(&answer, session.media));
         Ok(session)
     }
 
@@ -391,7 +409,20 @@ impl Session {
                 "RECEIVER_STATUS" => !payload["status"]["applications"]
                     .as_array()
                     .is_some_and(|apps| apps.iter().any(|a| a["sessionId"].as_str() == Some(self.session_id.as_str()))),
-                "MEDIA_STATUS" => has_ended(&payload, self.media, &self.url),
+                "MEDIA_STATUS" => {
+                    if let Some(item) = queue_item(&payload, self.media) {
+                        *self.item.lock().unwrap_or_else(PoisonError::into_inner) = Some(item);
+                    }
+                    let status = &payload["status"][0];
+                    if let Some(title) = status["media"]["metadata"]["title"].as_str() {
+                        debug!(title, state = status["playerState"].as_str(), "the device says what it's showing");
+                    }
+                    has_ended(&payload, self.media, &self.url)
+                }
+                "INVALID_REQUEST" | "INVALID_PLAYER_STATE" | "ERROR" => {
+                    debug!(kind, reason = payload["reason"].as_str(), "the device turned down a request");
+                    false
+                }
                 _ => false,
             };
             if finished {
@@ -399,6 +430,30 @@ impl Session {
             }
         }
         self.alive.load(Ordering::Acquire)
+    }
+
+    /// Changes what the device shows, leaving the stream playing.
+    pub fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
+        // Reads any statuses that are waiting, which say what to change.
+        if !self.is_playing() {
+            return Ok(());
+        }
+        let item = *self.item.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(session), Some(item)) = (self.media, item) else {
+            debug!("the device hasn't said which entry is playing, so what it shows can't be changed");
+            return Ok(());
+        };
+        let request = self.next_request();
+        self.send(
+            &self.transport,
+            NS_MEDIA,
+            json!({
+                "type": "QUEUE_UPDATE",
+                "requestId": request,
+                "mediaSessionId": session,
+                "items": [{"itemId": item, "media": media(&self.url, &self.content_type, metadata)}],
+            }),
+        )
     }
 
     /// The device's volume from 0 to 100, once it has said.
@@ -466,6 +521,27 @@ mod tests {
         assert_eq!(load_answer(&told_all, 2, URL).unwrap().unwrap(), Some(5));
         let failed = status(2, 5, "IDLE", Some("ERROR"), None);
         assert!(load_answer(&failed, 2, URL).unwrap().is_err());
+    }
+
+    #[test]
+    fn only_our_stream_says_which_entry_is_playing() {
+        let mut payload = status(0, 5, "PLAYING", None, Some(URL));
+        assert_eq!(queue_item(&payload, Some(5)), None);
+        payload["status"][0]["currentItemId"] = json!(3);
+        assert_eq!(queue_item(&payload, Some(5)), Some(3));
+        assert_eq!(queue_item(&payload, Some(6)), None);
+        assert_eq!(queue_item(&json!({"status": []}), Some(5)), None);
+    }
+
+    #[test]
+    fn cover_art_is_only_mentioned_when_there_is_some() {
+        let mut metadata = Metadata { title: "Song".into(), ..Metadata::default() };
+        assert!(media(URL, "audio/wav", &metadata)["metadata"].get("images").is_none());
+        metadata.image_url = Some("http://192.168.1.2:9000/cover.jpg".into());
+        assert_eq!(
+            media(URL, "audio/wav", &metadata)["metadata"]["images"][0]["url"],
+            "http://192.168.1.2:9000/cover.jpg"
+        );
     }
 
     #[test]

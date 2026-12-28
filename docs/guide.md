@@ -98,7 +98,7 @@ A Mac set to Current User only accepts devices signed in to the same Apple Accou
 
 ## What's playing
 
-AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on.
+AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers and Google Cast devices that can show it, and updates it when the track changes. UPnP speakers get the track that was playing when they were turned on.
 
 AirTandem can read what's playing from:
 

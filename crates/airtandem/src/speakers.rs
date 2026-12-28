@@ -31,6 +31,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether it may show cover art.
+    pub fn shows_artwork(&self) -> bool {
+        matches!(self, Self::AirPlay { .. } | Self::Cast(_))
+    }
+
     /// What the speaker list calls it.
     fn describe(&self) -> &'static str {
         match self {
@@ -118,8 +123,8 @@ impl Speaker {
     pub fn shows_artwork(&self) -> bool {
         match self.state {
             State::Off => false,
-            State::Connecting(_) => matches!(self.kind, Kind::AirPlay { .. }),
-            State::On(ref link) => matches!(link, Link::AirPlay(_)),
+            State::Connecting(_) => self.kind.shows_artwork(),
+            State::On(ref link) => matches!(link, Link::AirPlay(_) | Link::Cast(_)),
         }
     }
 
@@ -195,8 +200,10 @@ impl Link {
 
     /// Passes on what's playing, to speakers that can show it while they play.
     pub fn set_track(&self, track: &NowPlaying) {
-        if let Self::AirPlay(session) = self {
-            session.set_metadata(airplay_metadata(track));
+        match self {
+            Self::AirPlay(session) => session.set_metadata(airplay_metadata(track)),
+            Self::Cast(link) => link.set_track(track),
+            Self::Upnp(_) | Self::Local { .. } => {}
         }
     }
 }
@@ -233,6 +240,18 @@ impl Served {
         });
         let url = relay.publish("audio/wav", "wav", open).map_err(|e| e.to_string())?;
         Ok(Self { url, relay, closers })
+    }
+
+    /// Serves the track's cover art, if it has any, and returns where.
+    fn publish_artwork(&self, track: &NowPlaying) -> Option<String> {
+        let (kind, picture) = track.artwork.clone()?;
+        let extension = kind.strip_prefix("image/").unwrap_or_default().to_owned();
+        let picture: Arc<[u8]> = picture.into();
+        let open: Open = Arc::new(move || {
+            let length = Some(picture.len() as u64);
+            Ok(Body { reader: Box::new(std::io::Cursor::new(Arc::clone(&picture))), length })
+        });
+        self.relay.publish(&kind, &extension, open).ok()
     }
 }
 
@@ -272,7 +291,31 @@ impl NetworkLink {
 /// A Cast device playing our stream.
 pub struct CastLink {
     pub session: airtandem_cast::Session,
-    _served: Served,
+    served: Served,
+    /// Where the device fetches the cover art from.
+    artwork: Mutex<Option<String>>,
+}
+
+impl CastLink {
+    fn set_track(&self, track: &NowPlaying) {
+        let artwork = self.served.publish_artwork(track);
+        if let Err(error) = self.session.set_metadata(&cast_metadata(track, artwork.clone())) {
+            tracing::debug!(%error, "couldn't tell the device what's playing");
+        }
+        let old = std::mem::replace(&mut *self.artwork.lock().unwrap_or_else(PoisonError::into_inner), artwork);
+        if let Some(old) = old {
+            self.served.relay.withdraw(&old);
+        }
+    }
+}
+
+fn cast_metadata(track: &NowPlaying, image_url: Option<String>) -> airtandem_cast::Metadata {
+    airtandem_cast::Metadata {
+        title: or_default(&track.title),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        image_url,
+    }
 }
 
 /// Whether the speaker's current track is our stream. If it can't say, it's assumed to be, since
@@ -361,16 +404,12 @@ fn connect_cast(
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
     let served = Served::start(IpAddr::V4(device.address), hub, delay_ms)?;
-    let metadata = airtandem_cast::Metadata {
-        title: or_default(&track.title),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
-        image_url: None,
-    };
+    let artwork = served.publish_artwork(track);
+    let metadata = cast_metadata(track, artwork.clone());
     let session =
         airtandem_cast::Session::start(device, &served.url, "audio/wav", &metadata).map_err(|e| e.to_string())?;
     let volume = session.volume();
-    Ok((Link::Cast(Box::new(CastLink { session, _served: served })), volume))
+    Ok((Link::Cast(Box::new(CastLink { session, served, artwork: Mutex::new(artwork) })), volume))
 }
 
 pub enum ConnectError {

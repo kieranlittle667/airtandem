@@ -1180,8 +1180,8 @@ impl App {
                 let source = self.track_source();
                 let started = thread::Builder::new().name("connect".into()).spawn(move || {
                     // What's playing goes to the speaker as it starts, so read it if it isn't known.
-                    // Cover art is only read while an AirPlay speaker is on, so it may be missing.
-                    let artwork = matches!(kind, Kind::AirPlay { .. });
+                    // Cover art is only read while a speaker that shows it is on, so it may be missing.
+                    let artwork = kind.shows_artwork();
                     let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
                     let track = if known_enough { known } else { source.read(true) };
                     let result = speakers::connect(kind, hub, saved, password, &track);
