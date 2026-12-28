@@ -501,18 +501,28 @@ impl App {
             RemoteCommand::Stop => MediaCommand::Stop,
             RemoteCommand::Next => MediaCommand::Next,
             RemoteCommand::Previous => MediaCommand::Previous,
-            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Mute => {
-                let (id, current) = {
+            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Volume(_) | RemoteCommand::Mute => {
+                let (id, current, asks) = {
                     let state = self.state.borrow();
-                    let id = state.speakers[index].id.clone();
-                    let volume = state.settings.speaker(&id).airplay_volume;
-                    (id, volume)
+                    let speaker = &state.speakers[index];
+                    let current = speaker.shown_volume(&state.settings.speaker(&speaker.id));
+                    let asks = matches!(&speaker.kind, Kind::AirPlay { device, .. } if device.asks_for_volume);
+                    (speaker.id.clone(), current, asks)
                 };
+                if let RemoteCommand::Volume(volume) = command
+                    && !asks
+                {
+                    self.airplay_volume_reported(index, volume);
+                    return;
+                }
                 let unmute = self.state.borrow().muted.get(&id).copied();
                 let volume = match (command, current) {
                     // The speaker's mute button turns it off and on again.
                     (RemoteCommand::Mute, _) if unmute.is_some() => unmute.unwrap_or(0),
                     (RemoteCommand::Mute, Some(current)) if current > 0 => 0,
+                    // Already here, such as when the speaker repeats what it was just sent.
+                    (RemoteCommand::Volume(volume), Some(current)) if volume == current => return,
+                    (RemoteCommand::Volume(volume), _) => volume,
                     (RemoteCommand::VolumeUp, Some(current)) => current.saturating_add(5).min(100),
                     (RemoteCommand::VolumeDown, Some(current)) => current.saturating_sub(5),
                     // Without a volume to step from, a guess could be far louder than now.
@@ -532,6 +542,20 @@ impl App {
             }
         };
         self.control_source(media);
+    }
+
+    /// An AirPlay speaker's volume has changed. Sending it back could change it again, so it's only
+    /// shown.
+    fn airplay_volume_reported(&self, index: usize, volume: u8) {
+        {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            let speaker = &mut state.speakers[index];
+            tracing::debug!(speaker = %speaker.name, volume, "a speaker reported its volume");
+            speaker.airplay_volume_reported(volume, &state.settings.speaker(&speaker.id));
+        }
+        self.refresh_row(index);
+        self.show_volume(index);
     }
 
     fn bind(&self) {
@@ -1325,6 +1349,9 @@ impl App {
                 }
             } else if speaker.uses_airplay() {
                 state.settings.speaker_mut(&speaker.id).airplay_volume = Some(volume);
+                // What it reported before no longer counts.
+                speaker.volume = None;
+                tracing::debug!(speaker = %speaker.name, volume, "setting an AirPlay speaker's volume");
                 if let Power::On(Link::AirPlay(session)) = &speaker.state {
                     session.set_volume(volume);
                 }
