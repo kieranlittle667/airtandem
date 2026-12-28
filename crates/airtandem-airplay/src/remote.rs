@@ -17,6 +17,8 @@ use std::{
 use airtandem_mdns::Registration;
 use tracing::debug;
 
+use crate::volume_from_db;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCommand {
     PlayPause,
@@ -27,12 +29,18 @@ pub enum RemoteCommand {
     Previous,
     VolumeUp,
     VolumeDown,
+    /// The volume the speaker was set to, from 0 to 100.
+    Volume(u8),
     Mute,
 }
 
 impl RemoteCommand {
     fn parse(path: &str) -> Option<Self> {
-        let name = path.strip_prefix("/ctrl-int/1/")?.split(['?', '/']).next()?;
+        let request = path.strip_prefix("/ctrl-int/1/")?;
+        if let Some(db) = request.strip_prefix("setproperty?dmcp.device-volume=") {
+            return db.parse().ok().filter(|db: &f32| db.is_finite()).map(|db| Self::Volume(volume_from_db(db)));
+        }
+        let name = request.split(['?', '/']).next()?;
         Some(match name {
             "playpause" => Self::PlayPause,
             "play" | "playresume" => Self::Play,
@@ -184,7 +192,10 @@ fn answer(mut stream: TcpStream, from: IpAddr, handler: &Handler) {
             "204 No Content"
         }
         Some(_) => "403 Forbidden",
-        None => "400 Bad Request",
+        None => {
+            debug!(request = text.lines().next(), "a speaker asked for something unknown");
+            "400 Bad Request"
+        }
     };
     let _ = stream
         .write_all(format!("HTTP/1.1 {status}\r\nDAAP-Server: AirTandem\r\nContent-Length: 0\r\n\r\n").as_bytes());
@@ -198,6 +209,14 @@ mod tests {
     fn requests_are_read() {
         let head = "GET /ctrl-int/1/nextitem HTTP/1.1\r\nHost: x\r\nActive-Remote: 1986535575\r\n\r\n";
         assert_eq!(parse_request(head), Some((RemoteCommand::Next, 1_986_535_575)));
+        let volume = |db: &str| {
+            parse_request(&format!(
+                "GET /ctrl-int/1/setproperty?dmcp.device-volume={db} HTTP/1.1\r\nActive-Remote: 1\r\n\r\n"
+            ))
+        };
+        assert_eq!(volume("-22.500000"), Some((RemoteCommand::Volume(25), 1)));
+        assert_eq!(volume("-144.0"), Some((RemoteCommand::Volume(0), 1)));
+        assert_eq!(volume("NaN"), None);
         let unknown = "GET /ctrl-int/1/shuffle_songs HTTP/1.1\r\nActive-Remote: 1\r\n\r\n";
         assert_eq!(parse_request(unknown), None);
         let anonymous = "GET /ctrl-int/1/play HTTP/1.1\r\n\r\n";

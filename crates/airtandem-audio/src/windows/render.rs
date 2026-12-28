@@ -58,14 +58,7 @@ impl Drop for Event {
     }
 }
 
-fn run(
-    device: Option<&str>,
-    mut tap: Tap,
-    gain: &Gain,
-    delay_ms: u64,
-    stop: &AtomicBool,
-    started: &mpsc::Sender<Result<(), String>>,
-) {
+fn run(device: Option<&str>, mut tap: Tap, gain: &Gain, stop: &AtomicBool, started: &mpsc::Sender<Result<(), String>>) {
     let _com = Com::init();
     let setup = || -> windows_core::Result<(IAudioClient, IAudioRenderClient, Event, u32)> {
         let device = devices::device(device, devices::Direction::Output)?;
@@ -106,6 +99,7 @@ fn run(
         // SAFETY: waiting on our own event.
         let asked = unsafe { WaitForSingleObject(event.0, 200) } == WAIT_OBJECT_0;
         // The device's clock and the source's drift apart a little; never let the gap build up.
+        let delay_ms = tap.delay_ms();
         if tap.queued_ms() > delay_ms + 400 {
             tap.trim_to(delay_ms + 100);
         }
@@ -149,14 +143,14 @@ fn run(
 
 impl LocalOutput {
     /// Starts playing `tap` to a device, or the default one, and returns once it is playing or
-    /// has failed. `delay_ms` is the delay the tap was made with.
-    pub fn start(device: Option<String>, tap: Tap, gain: Gain, delay_ms: u32) -> Result<Self, String> {
+    /// has failed.
+    pub fn start(device: Option<String>, tap: Tap, gain: Gain) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("local-output".into())
-            .spawn(move || run(device.as_deref(), tap, &gain, u64::from(delay_ms), &stopping, &started))
+            .spawn(move || run(device.as_deref(), tap, &gain, &stopping, &started))
             .map_err(|e| e.to_string())?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { stop, thread: Some(thread) }),

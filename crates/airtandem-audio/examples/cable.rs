@@ -17,7 +17,7 @@ fn main() {
         return;
     };
     let tone = Hub::new();
-    let output = windows::LocalOutput::start(Some(cable_in), tone.tap(0), windows::Gain::new(0.5), 0).unwrap();
+    let output = windows::LocalOutput::start(Some(cable_in), tone.tap(0), windows::Gain::new(0.5)).unwrap();
     let heard = Hub::new();
     let mut tap = heard.tap(0);
     let capture = windows::Capture::start(windows::Source::Input { device: Some(cable_out) }, heard.clone()).unwrap();
