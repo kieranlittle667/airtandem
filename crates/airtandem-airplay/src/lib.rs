@@ -43,6 +43,9 @@ pub struct AirPlayDevice {
     /// Whether it only lets in devices signed in to its owner's account, as a Mac does when
     /// AirPlay is allowed for the current user only. Nothing else can pair with it.
     pub owner_only: bool,
+    /// Whether a volume changed on it is only a request, which does nothing until it's sent back.
+    /// Sonos speakers do this. Others have already changed, and sending it back can change it again.
+    pub asks_for_volume: bool,
 }
 
 impl AirPlayDevice {
@@ -109,9 +112,18 @@ fn owner_only_ids(found: &[airtandem_mdns::Found]) -> Vec<String> {
     found.iter().filter(|f| f.txt("act") == Some("2")).filter_map(|f| f.txt("deviceid").map(plain_id)).collect()
 }
 
+/// The receivers whose AirPlay record says Sonos made them.
+fn sonos_ids(found: &[airtandem_mdns::Found]) -> Vec<String> {
+    found
+        .iter()
+        .filter(|f| f.txt("manufacturer") == Some("Sonos"))
+        .filter_map(|f| f.txt("deviceid").map(plain_id))
+        .collect()
+}
+
 /// Looks for receivers for up to `wait`.
 pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
-    let access = thread::spawn(move || owner_only_ids(&airtandem_mdns::browse("_airplay._tcp.local.", wait)));
+    let records = thread::spawn(move || airtandem_mdns::browse("_airplay._tcp.local.", wait));
     let mut devices: Vec<AirPlayDevice> = airtandem_mdns::browse("_raop._tcp.local.", wait)
         .into_iter()
         .map(|found| {
@@ -131,12 +143,16 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
                 plain_audio: encryption.split(',').any(|e| e.trim() == "0"),
                 airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
                 owner_only: false,
+                asks_for_volume: false,
             }
         })
         .collect();
-    let owner_only = access.join().unwrap_or_default();
+    let records = records.join().unwrap_or_default();
+    let owner_only = owner_only_ids(&records);
+    let sonos = sonos_ids(&records);
     for device in &mut devices {
         device.owner_only = owner_only.contains(&plain_id(&device.id));
+        device.asks_for_volume = sonos.contains(&plain_id(&device.id));
     }
     devices.sort_by_key(|d| d.name.to_lowercase());
     devices
@@ -837,6 +853,7 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
+            asks_for_volume: false,
         };
         assert_eq!(device.versions(), vec![Version::Two, Version::One]);
         let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };

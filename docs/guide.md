@@ -117,7 +117,7 @@ While an AirPlay speaker is on, its own play, pause, next and previous buttons, 
 - For all system audio, the command goes to whichever app Windows shows in its media controls.
 - Inputs can't be controlled.
 
-Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjust it in steps of 5. Some speakers, such as Sonos, send their new volume instead, and AirTandem follows it exactly.
+Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjust it in steps of 5. Sonos and some other speakers send their new volume instead, and AirTandem shows it in the Speakers list.
 
 UPnP, Google Cast and this computer's speakers can't send commands back.
 
@@ -126,7 +126,7 @@ UPnP, Google Cast and this computer's speakers can't send commands back.
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
 
 - For UPnP and Google Cast speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
-- Some AirPlay speakers, such as Sonos, send AirTandem their volume when they turn on and when it changes. AirTandem can't ask the others, so it leaves their volume alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. Once it knows the volume, AirTandem remembers it and sets it each time the speaker turns on. Buttons that only ask for louder or quieter don't work until AirTandem knows the volume.
+- Some AirPlay speakers send AirTandem their volume. Sonos does so when it turns on and when it changes. A Denon does so about every 25 seconds, and its scale is slightly different, so AirTandem ignores differences of 3 or less. AirTandem remembers a volume changed on a Sonos, but not one changed on another speaker. It can't ask speakers that don't send it, so it leaves their volume alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. Once it knows the volume, AirTandem remembers it and sets it each time the speaker turns on. Buttons that only ask for louder or quieter don't work until AirTandem knows the volume.
 - For speakers on this computer, AirTandem sets the level itself, and remembers it between runs. The Windows volume still applies as well.
 
 ## Lining up speakers with a delay
