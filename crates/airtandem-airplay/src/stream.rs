@@ -3,7 +3,8 @@
 //!
 //! The timing follows RAOP-Player and pyatv: RTP time runs a fixed latency ahead of the frames
 //! sent, and every second a sync packet says which RTP time is due now. Receivers that share our
-//! clock therefore play in step with each other.
+//! clock therefore play in step with each other. The two halves of a stereo pair also have to play
+//! the same moment of the source, so one thread sends each packet of audio to both.
 
 use std::{
     collections::HashMap,
@@ -35,13 +36,18 @@ static TIMING_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// Seconds between 1900, where NTP counts from, and 1970.
 const NTP_EPOCH_OFFSET: u64 = 0x83AA_7E80;
 
-/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below. The system
-/// clock is only read once, so correcting it doesn't put the speakers and the audio out of step.
-pub fn ntp_now() -> u64 {
+/// The time since 1970. The system clock is only read once, so correcting it doesn't put the
+/// speakers and the audio out of step.
+pub fn unix_now() -> Duration {
     static FIRST: OnceLock<(Instant, Duration)> = OnceLock::new();
     let (read, time) =
         FIRST.get_or_init(|| (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()));
-    let now = *time + read.elapsed();
+    *time + read.elapsed()
+}
+
+/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below.
+pub fn ntp_now() -> u64 {
+    let now = unix_now();
     let fraction = (u64::from(now.subsec_micros()) << 32) / 1_000_000;
     ((now.as_secs() + NTP_EPOCH_OFFSET) << 32) | fraction
 }
@@ -54,6 +60,12 @@ pub fn ntp_to_frames(ntp: u64) -> u64 {
 /// A count of frames as an NTP time.
 pub fn frames_to_ntp(frames: u64) -> u64 {
     (((u128::from(frames) << 16) / u128::from(SAMPLE_RATE)) << 16) as u64
+}
+
+/// A count of frames as nanoseconds since 1970, which is how the PTP clock counts.
+fn frames_to_unix_nanos(frames: u64) -> u64 {
+    let nanos = u128::from(frames) * 1_000_000_000 / u128::from(SAMPLE_RATE);
+    nanos.saturating_sub(u128::from(NTP_EPOCH_OFFSET) * 1_000_000_000) as u64
 }
 
 /// Encrypts AirPlay 2 audio: ChaCha20-Poly1305 over the payload, with the RTP timestamp and SSRC
@@ -142,6 +154,8 @@ struct Shared {
     start: u64,
     sequence: AtomicU16,
     ssrc: u32,
+    /// The PTP clock the receiver follows, if it does.
+    ptp_clock: Option<u64>,
     backlog: Mutex<HashMap<u16, Vec<u8>>>,
     /// When the receiver last sent anything, such as asking the time, which it does while it plays.
     last_heard: Arc<Mutex<Instant>>,
@@ -180,10 +194,31 @@ impl Sockets {
     }
 }
 
-/// The audio on its way to one receiver. Stops when dropped.
+/// The audio on its way to one receiver, or to both halves of a stereo pair. Stops when dropped.
 pub struct Streamer {
-    shared: Arc<Shared>,
+    /// One for each receiver.
+    shared: Vec<Arc<Shared>>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// A receiver that's ready for audio.
+pub struct Receiver {
+    pub clock: PreparedClock,
+    pub control: UdpSocket,
+    pub ports: Ports,
+    pub cipher: Option<AudioCipher>,
+    /// The PTP clock it follows, if it does.
+    pub ptp_clock: Option<u64>,
+    /// When it last asked the time.
+    pub heard: Arc<Mutex<Instant>>,
+}
+
+/// Where one receiver's audio goes.
+struct Output {
+    shared: Arc<Shared>,
+    socket: UdpSocket,
+    cipher: Option<AudioCipher>,
+    first: bool,
 }
 
 /// The RTP sequence number and time the stream starts at, which RECORD and FLUSH announce.
@@ -200,9 +235,9 @@ fn random<const N: usize>() -> [u8; N] {
 
 impl Streamer {
     /// Starts answering timing questions straight away, as receivers ask during SETUP.
-    pub fn prepare(ssrc: u32) -> (Arc<PreparedClock>, Start) {
+    pub fn prepare(ssrc: u32) -> (PreparedClock, Start) {
         let sequence = u16::from_le_bytes(random());
-        let prepared = Arc::new(PreparedClock { sequence, ssrc });
+        let prepared = PreparedClock { sequence, ssrc };
         let begin = Start { sequence, rtp_time: LATENCY };
         (prepared, begin)
     }
@@ -237,66 +272,66 @@ impl Streamer {
         (stop, heard, thread)
     }
 
-    /// Starts sending `tap` in real time, with sync packets and resends.
-    pub fn start(
-        clock: &PreparedClock,
-        tap: Tap,
-        control: UdpSocket,
-        ports: &Ports,
-        cipher: Option<AudioCipher>,
-        heard: Arc<Mutex<Instant>>,
-    ) -> std::io::Result<Self> {
-        let audio = UdpSocket::bind((control.local_addr()?.ip(), 0))?;
-        audio.connect(ports.audio)?;
+    /// Starts sending `tap` in real time, with sync packets and resends. Every receiver is sent the
+    /// same audio with the same times, so they play it together.
+    pub fn start(tap: Tap, receivers: Vec<Receiver>) -> std::io::Result<Self> {
         let start = ntp_to_frames(ntp_now());
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            head: Mutex::new(start),
-            start,
-            sequence: AtomicU16::new(clock.sequence),
-            ssrc: clock.ssrc,
-            backlog: Mutex::new(HashMap::new()),
-            last_heard: heard,
-            packets_sent: AtomicU32::new(0),
-        });
-        let mut threads = Vec::new();
-        {
-            let shared = Arc::clone(&shared);
-            threads.push(
-                thread::Builder::new()
-                    .name("airplay-audio".into())
-                    .spawn(move || send_audio(&shared, tap, &audio, cipher))?,
-            );
+        // Built first, so that if anything here fails, dropping it stops what was started.
+        let mut streamer = Self { shared: Vec::new(), threads: Vec::new() };
+        let mut outputs = Vec::new();
+        let mut controls = Vec::new();
+        for Receiver { clock, control, ports, cipher, ptp_clock, heard } in receivers {
+            let socket = UdpSocket::bind((control.local_addr()?.ip(), 0))?;
+            socket.connect(ports.audio)?;
+            let shared = Arc::new(Shared {
+                stop: AtomicBool::new(false),
+                head: Mutex::new(start),
+                start,
+                sequence: AtomicU16::new(clock.sequence),
+                ssrc: clock.ssrc,
+                ptp_clock,
+                backlog: Mutex::new(HashMap::new()),
+                last_heard: heard,
+                packets_sent: AtomicU32::new(0),
+            });
+            streamer.shared.push(Arc::clone(&shared));
+            outputs.push(Output { shared: Arc::clone(&shared), socket, cipher, first: true });
+            controls.push((shared, control, ports.control));
         }
-        {
-            let shared = Arc::clone(&shared);
-            let to = ports.control;
-            threads.push(
+        streamer
+            .threads
+            .push(thread::Builder::new().name("airplay-audio".into()).spawn(move || send_audio(&mut outputs, tap))?);
+        for (shared, control, to) in controls {
+            streamer.threads.push(
                 thread::Builder::new()
                     .name("airplay-control".into())
                     .spawn(move || control_loop(&shared, &control, to))?,
             );
         }
-        Ok(Self { shared, threads })
+        Ok(streamer)
     }
 
     /// RTP time of the next frame, for metadata that should line up with the audio.
     pub fn rtp_time(&self) -> u32 {
-        self.shared.rtp_time()
+        self.shared.first().map_or(0, |shared| shared.rtp_time())
     }
 
     pub fn packets_sent(&self) -> u32 {
-        self.shared.packets_sent.load(Ordering::Relaxed)
+        self.shared.iter().map(|shared| shared.packets_sent.load(Ordering::Relaxed)).sum()
     }
 
+    /// When the receiver that's been quiet longest was last heard from.
     pub fn last_heard(&self) -> Instant {
-        *self.shared.last_heard.lock().unwrap_or_else(PoisonError::into_inner)
+        let heard = |shared: &Arc<Shared>| *shared.last_heard.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shared.iter().map(heard).min().unwrap_or_else(Instant::now)
     }
 }
 
 impl Drop for Streamer {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        for shared in &self.shared {
+            shared.stop.store(true, Ordering::Release);
+        }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -327,17 +362,52 @@ fn frames_to_skip(due: u64, sent: u64) -> u64 {
     if owed > u64::from(LATENCY) { owed / packet * packet } else { 0 }
 }
 
-fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Option<AudioCipher>) {
+impl Output {
+    fn send(&mut self, samples: &[i16]) {
+        let shared = &self.shared;
+        let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed);
+        let rtp_time = shared.rtp_time();
+        let mut header = [0u8; 12];
+        header[0] = 0x80;
+        header[1] = if self.first { 0xe0 } else { 0x60 };
+        header[2..4].copy_from_slice(&sequence.to_be_bytes());
+        header[4..8].copy_from_slice(&rtp_time.to_be_bytes());
+        header[8..12].copy_from_slice(&shared.ssrc.to_be_bytes());
+        // Uncompressed ALAC, which every receiver plays. Some that say they take PCM play nothing.
+        let mut payload = alac_frame(samples);
+        if let Some(cipher) = &mut self.cipher {
+            cipher.seal(&header, &mut payload);
+        }
+        let mut packet = header.to_vec();
+        packet.extend(payload);
+        let _ = self.socket.send(&packet);
+        {
+            let mut backlog = shared.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+            backlog.insert(sequence, packet);
+            if backlog.len() > BACKLOG {
+                backlog.remove(&sequence.wrapping_sub(BACKLOG as u16));
+            }
+        }
+        self.first = false;
+        self.advance(u64::from(FRAMES_PER_PACKET));
+        shared.packets_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn advance(&self, frames: u64) {
+        *self.shared.head.lock().unwrap_or_else(PoisonError::into_inner) += frames;
+    }
+}
+
+fn send_audio(outputs: &mut [Output], mut tap: Tap) {
     let samples_per_packet = FRAMES_PER_PACKET as usize * 2;
     let mut samples = vec![0.0f32; samples_per_packet];
     let began = Instant::now();
     let mut frames_sent: u64 = 0;
-    let mut first = true;
     // For the debug log: the loudest sample and how many packets the source couldn't fill.
     let (mut peak, mut short, mut packets, mut reported) = (0.0f32, 0u32, 0u32, Instant::now());
     // Also how often audio was dropped to catch up, and the longest wait between packets.
     let (mut trims, mut longest, mut last_sent) = (0u32, Duration::ZERO, Instant::now());
-    while !shared.stop.load(Ordering::Acquire) {
+    while !outputs.iter().any(|output| output.shared.stop.load(Ordering::Acquire)) {
         if reported.elapsed() >= Duration::from_secs(5) {
             let timing = TIMING_REQUESTS.swap(0, Ordering::Relaxed);
             let longest_ms = longest.as_millis() as u64;
@@ -350,7 +420,9 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         if skipped > 0 {
             tracing::debug!(skipped, "too far behind to catch up");
             frames_sent += skipped;
-            *shared.head.lock().unwrap_or_else(PoisonError::into_inner) += skipped;
+            for output in &*outputs {
+                output.advance(skipped);
+            }
         }
         if frames_sent + u64::from(FRAMES_PER_PACKET) > due {
             thread::sleep(Duration::from_millis(2));
@@ -368,41 +440,37 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
         }
         peak = samples.iter().fold(peak, |p, s| p.max(s.abs()));
 
-        let sequence = shared.sequence.fetch_add(1, Ordering::Relaxed);
-        let rtp_time = shared.rtp_time();
-        let mut header = [0u8; 12];
-        header[0] = 0x80;
-        header[1] = if first { 0xe0 } else { 0x60 };
-        header[2..4].copy_from_slice(&sequence.to_be_bytes());
-        header[4..8].copy_from_slice(&rtp_time.to_be_bytes());
-        header[8..12].copy_from_slice(&shared.ssrc.to_be_bytes());
-        // Uncompressed ALAC, which every receiver plays. Some that say they take PCM play nothing.
-        let mut payload = alac_frame(&samples.iter().map(|s| to_i16(*s)).collect::<Vec<_>>());
-        if let Some(cipher) = &mut cipher {
-            cipher.seal(&header, &mut payload);
+        let converted: Vec<i16> = samples.iter().map(|s| to_i16(*s)).collect();
+        for output in &mut *outputs {
+            output.send(&converted);
         }
-        let mut packet = header.to_vec();
-        packet.extend(payload);
-        let _ = socket.send(&packet);
         longest = longest.max(last_sent.elapsed());
         last_sent = Instant::now();
-        {
-            let mut backlog = shared.backlog.lock().unwrap_or_else(PoisonError::into_inner);
-            backlog.insert(sequence, packet);
-            if backlog.len() > BACKLOG {
-                backlog.remove(&sequence.wrapping_sub(BACKLOG as u16));
-            }
-        }
-        first = false;
         frames_sent += u64::from(FRAMES_PER_PACKET);
-        *shared.head.lock().unwrap_or_else(PoisonError::into_inner) += u64::from(FRAMES_PER_PACKET);
-        shared.packets_sent.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-fn sync_packet(shared: &Shared, first: bool) -> [u8; 20] {
+/// The packet for receivers that follow the PTP clock: the frame due now, the time by that clock,
+/// how far ahead audio is sent, and which clock it is.
+fn ptp_sync_packet(head: u64, rtp_time: u32, clock: u64, first: bool) -> [u8; 28] {
+    let mut packet = [0u8; 28];
+    packet[0] = if first { 0x90 } else { 0x80 };
+    packet[1] = 0xd7;
+    packet[2..4].copy_from_slice(&6u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&rtp_time.wrapping_sub(LATENCY).to_be_bytes());
+    packet[8..16].copy_from_slice(&frames_to_unix_nanos(head).to_be_bytes());
+    // Receivers add a quarter of a second of their own, as they do to the other kind.
+    packet[16..20].copy_from_slice(&rtp_time.wrapping_sub(SAMPLE_RATE / 4).to_be_bytes());
+    packet[20..28].copy_from_slice(&clock.to_be_bytes());
+    packet
+}
+
+fn sync_packet(shared: &Shared, first: bool) -> Vec<u8> {
     let head = *shared.head.lock().unwrap_or_else(PoisonError::into_inner);
     let rtp_time = (head.wrapping_sub(shared.start).wrapping_add(u64::from(LATENCY))) as u32;
+    if let Some(clock) = shared.ptp_clock {
+        return ptp_sync_packet(head, rtp_time, clock, first).to_vec();
+    }
     let mut packet = [0u8; 20];
     packet[0] = if first { 0x90 } else { 0x80 };
     packet[1] = 0xd4;
@@ -410,7 +478,7 @@ fn sync_packet(shared: &Shared, first: bool) -> [u8; 20] {
     packet[4..8].copy_from_slice(&rtp_time.wrapping_sub(LATENCY).to_be_bytes());
     packet[8..16].copy_from_slice(&frames_to_ntp(head).to_be_bytes());
     packet[16..20].copy_from_slice(&rtp_time.to_be_bytes());
-    packet
+    packet.to_vec()
 }
 
 fn control_loop(shared: &Shared, socket: &UdpSocket, to: SocketAddr) {
@@ -459,6 +527,77 @@ mod tests {
             assert!(trim_backlog(&mut tap));
             assert_eq!(tap.queued_ms(), u64::from(delay) + 150);
         }
+    }
+
+    /// What a receiver at the other end of these sockets was sent in half a second: each audio
+    /// packet's payload by its RTP time, and the RTP time each sync packet puts at the start of
+    /// the clock.
+    fn received(audio: &UdpSocket, control: &UdpSocket) -> (HashMap<u32, Vec<u8>>, Vec<u64>) {
+        let read = |socket: &UdpSocket| {
+            socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            let mut packets = Vec::new();
+            let mut packet = [0u8; 2048];
+            while let Ok(count) = socket.recv(&mut packet) {
+                packets.push(packet[..count].to_vec());
+            }
+            packets
+        };
+        let number = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
+        let audio = read(audio).iter().map(|p| (number(&p[4..8]), p[12..].to_vec())).collect();
+        let sync = |p: &Vec<u8>| {
+            let ntp = u64::from_be_bytes(p[8..16].try_into().unwrap());
+            ntp_to_frames(ntp).wrapping_sub(u64::from(number(&p[4..8])))
+        };
+        (audio, read(control).iter().map(sync).collect())
+    }
+
+    #[test]
+    fn both_halves_of_a_pair_play_the_same_audio_at_the_same_time() {
+        let local = std::net::IpAddr::from([127, 0, 0, 1]);
+        let socket = || UdpSocket::bind((local, 0)).unwrap();
+        let ends = [(socket(), socket()), (socket(), socket())];
+        let receiver = |(audio, control): &(UdpSocket, UdpSocket), ssrc| {
+            let ours = socket();
+            ours.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            Receiver {
+                clock: Streamer::prepare(ssrc).0,
+                control: ours,
+                ports: Ports { audio: audio.local_addr().unwrap(), control: control.local_addr().unwrap() },
+                cipher: None,
+                ptp_clock: None,
+                heard: Arc::new(Mutex::new(Instant::now())),
+            }
+        };
+        let hub = airtandem_audio::Hub::new();
+        let tap = hub.tap(0);
+        // A quarter of a second in which no two samples in a packet are alike.
+        hub.push(&(0..22_050).map(|i| (i % 20_000) as f32 / 32_768.0).collect::<Vec<_>>());
+        let streamer = Streamer::start(tap, vec![receiver(&ends[0], 1), receiver(&ends[1], 2)]).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        drop(streamer);
+
+        let [(left, left_sync), (right, right_sync)] = ends.map(|(audio, control)| received(&audio, &control));
+        assert!(left.len() > 10, "{}", left.len());
+        assert_eq!(left, right);
+        assert!(!left_sync.is_empty() && !right_sync.is_empty());
+        // Frames survive the trip through NTP time to within one.
+        for (a, b) in left_sync.iter().zip(&right_sync) {
+            assert!(a.abs_diff(*b) <= 1, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn a_ptp_sync_ties_the_frame_due_now_to_the_clock() {
+        // Both kinds of sync packet must give the same moment, so speakers of each kind stay together.
+        let now = unix_now();
+        let head = ntp_to_frames(ntp_now());
+        let nanos = u128::from(frames_to_unix_nanos(head));
+        assert!(nanos.abs_diff(now.as_nanos()) < 5_000_000);
+        let packet = ptp_sync_packet(head, 100_000, 0x0211_2233_4455_0008, true);
+        assert_eq!(packet[..4], [0x90, 0xd7, 0, 6]);
+        assert_eq!(packet[4..8], (100_000 - LATENCY).to_be_bytes());
+        assert_eq!(packet[16..20], (100_000 - 11_025u32).to_be_bytes());
+        assert_eq!(packet[20..], 0x0211_2233_4455_0008u64.to_be_bytes());
     }
 
     #[test]

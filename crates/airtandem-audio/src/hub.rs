@@ -6,7 +6,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,14 +27,55 @@ fn samples_for_ms(ms: u64) -> usize {
     (SAMPLE_RATE as u64 * ms / 1000) as usize * CHANNELS
 }
 
+/// How far a speaker is held back, in milliseconds. It can be changed while the speaker plays.
+#[derive(Clone, Default)]
+pub struct Delay(Arc<AtomicU32>);
+
+impl Delay {
+    pub fn new(ms: u32) -> Self {
+        Self(Arc::new(AtomicU32::new(ms)))
+    }
+
+    pub fn set(&self, ms: u32) {
+        self.0.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 struct Queue {
     samples: VecDeque<f32>,
+    delay_ms: u64,
     /// How much of the queue holds the speaker back.
     delay: usize,
     /// The longest this tap may hold, including its delay.
     limit: usize,
     closed: bool,
     pushed: Instant,
+}
+
+impl Queue {
+    /// Holds the speaker back by a new amount: a longer delay plays silence next, and a shorter
+    /// one skips what would have played.
+    fn set_delay(&mut self, delay_ms: u64) {
+        if delay_ms == self.delay_ms {
+            return;
+        }
+        let delay = samples_for_ms(delay_ms);
+        if delay > self.delay {
+            for _ in self.delay..delay {
+                self.samples.push_front(0.0);
+            }
+        } else {
+            let skip = (self.delay - delay).min(self.samples.len()) / CHANNELS * CHANNELS;
+            self.samples.drain(..skip);
+        }
+        self.delay = delay;
+        self.delay_ms = delay_ms;
+        self.limit = delay + samples_for_ms(MAX_QUEUED_MS);
+    }
 }
 
 struct Shared {
@@ -96,10 +140,18 @@ impl Hub {
 
     /// A new tap that starts with `delay_ms` of silence, which holds that speaker back by as much.
     pub fn tap(&self, delay_ms: u32) -> Tap {
-        let delay = samples_for_ms(u64::from(delay_ms));
+        self.tap_with(Delay::new(delay_ms))
+    }
+
+    /// A new tap whose delay follows `delay` as it changes.
+    pub fn tap_with(&self, delay: Delay) -> Tap {
+        let wanted = delay;
+        let delay_ms = u64::from(wanted.get());
+        let delay = samples_for_ms(delay_ms);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 samples: std::iter::repeat_n(0.0, delay).collect(),
+                delay_ms,
                 delay,
                 limit: delay + samples_for_ms(MAX_QUEUED_MS),
                 closed: false,
@@ -108,7 +160,7 @@ impl Hub {
             ready: Condvar::new(),
         });
         self.taps.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&shared));
-        Tap { shared, delay_ms: u64::from(delay_ms), started: None, delivered: 0 }
+        Tap { shared, delay: wanted, started: None, delivered: 0 }
     }
 
     /// How many taps are still in use.
@@ -132,7 +184,8 @@ impl Hub {
 /// One speaker's share of the audio.
 pub struct Tap {
     shared: Arc<Shared>,
-    delay_ms: u64,
+    /// The delay wanted now. The queue catches up with it as the speaker reads.
+    delay: Delay,
     /// When paced reading began.
     started: Option<Instant>,
     /// Samples handed out by paced reading.
@@ -143,6 +196,7 @@ impl Tap {
     /// Takes whatever is queued, up to `out.len()` samples, without waiting. Returns how many.
     pub fn take(&mut self, out: &mut [f32]) -> usize {
         let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.set_delay(u64::from(self.delay.get()));
         let count = queue.samples.len().min(out.len()) / CHANNELS * CHANNELS;
         for (slot, sample) in out.iter_mut().zip(queue.samples.drain(..count)) {
             *slot = sample;
@@ -152,7 +206,7 @@ impl Tap {
 
     /// How much of the queue is the speaker's configured delay, in milliseconds.
     pub fn delay_ms(&self) -> u64 {
-        self.delay_ms
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).delay_ms
     }
 
     /// How much audio is waiting, in milliseconds.
@@ -184,6 +238,7 @@ impl Tap {
             if queue.closed {
                 return None;
             }
+            queue.set_delay(u64::from(self.delay.get()));
             let available = queue.samples.len().saturating_sub(queue.delay).min(out.len()) / CHANNELS * CHANNELS;
             if available > 0 {
                 for (slot, sample) in out.iter_mut().zip(queue.samples.drain(..available)) {
@@ -292,6 +347,45 @@ mod tests {
             got += tap.read_paced(&mut out).unwrap();
         }
         assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+        assert_eq!(tap.queued_ms(), 1000);
+    }
+
+    #[test]
+    fn a_delay_can_change_while_playing() {
+        let hub = Hub::new();
+        let delay = Delay::new(100);
+        let mut tap = hub.tap_with(delay.clone());
+        let mut out = vec![1.0; samples_for_ms(100)];
+        hub.push(&vec![0.5; samples_for_ms(300)]);
+        assert_eq!(tap.take(&mut out), samples_for_ms(100));
+        assert!(out.iter().all(|s| *s == 0.0));
+        // Longer: the extra is silence, then it carries on where it was.
+        delay.set(200);
+        tap.take(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+        assert_eq!((tap.delay_ms(), tap.queued_ms()), (200, 300));
+        tap.take(&mut out);
+        assert!(out.iter().all(|s| *s == 0.5));
+        // Shorter: what would have played is skipped.
+        delay.set(50);
+        tap.take(&mut out[..samples_for_ms(10)]);
+        assert_eq!((tap.delay_ms(), tap.queued_ms()), (50, 40));
+        // More than is queued, such as while the source is paused.
+        delay.set(0);
+        assert_eq!(tap.take(&mut out), 0);
+    }
+
+    #[test]
+    fn paced_reading_follows_a_changed_delay() {
+        let hub = Hub::new();
+        let delay = Delay::new(0);
+        let mut tap = hub.tap_with(delay.clone());
+        let mut out = vec![1.0; samples_for_ms(100)];
+        hub.push(&vec![0.5; samples_for_ms(50)]);
+        delay.set(1000);
+        // As much as before is handed over, so the speaker's own buffer stays as full.
+        assert_eq!(tap.read_paced(&mut out), Some(samples_for_ms(50)));
+        assert!(out[..samples_for_ms(50)].iter().all(|s| *s == 0.0));
         assert_eq!(tap.queued_ms(), 1000);
     }
 

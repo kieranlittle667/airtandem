@@ -95,20 +95,28 @@ fn read_session(session: &Session, with_artwork: bool) -> Option<NowPlaying> {
         now.artwork = properties.Thumbnail().ok().and_then(|thumbnail| {
             let stream = thumbnail.OpenReadAsync().ok()?.join().ok()?;
             let size = u32::try_from(stream.Size().ok()?).ok().filter(|s| *s > 0 && *s <= MAX_ARTWORK)?;
-            let kind = stream.ContentType().map(|t| t.to_string()).unwrap_or_default();
+            let named = stream.ContentType().map(|t| t.to_string()).unwrap_or_default();
             let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
             reader.LoadAsync(size).ok()?.join().ok()?;
             let mut bytes = vec![0u8; size as usize];
             reader.ReadBytes(&mut bytes).ok()?;
-            Some((if kind.is_empty() { image_type(&bytes).to_owned() } else { kind }, bytes))
+            Some((image_type(&bytes, &named), bytes))
         });
     }
     Some(now)
 }
 
-/// The type of an image, from its first bytes.
-fn image_type(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" }
+/// The type of an image, from its first bytes. `named` is what the app calls it, which is only used
+/// for other kinds of image, as some apps give several types at once.
+fn image_type(bytes: &[u8], named: &str) -> String {
+    let known = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || named.is_empty() {
+        "image/jpeg"
+    } else {
+        named
+    };
+    known.to_owned()
 }
 
 /// The media session for `app`, or for `None` the one Windows thinks is current.
@@ -375,6 +383,14 @@ mod tests {
 
     fn read(app: &str, title: &str) -> Option<(String, String)> {
         from_title(app, title).map(|n| (n.artist, n.title))
+    }
+
+    #[test]
+    fn an_images_own_bytes_decide_its_type() {
+        assert_eq!(image_type(&[0xFF, 0xD8, 0xFF, 0xE0], "image/jpegimage/jpg"), "image/jpeg");
+        assert_eq!(image_type(&[0x89, b'P', b'N', b'G'], "image/jpeg"), "image/png");
+        assert_eq!(image_type(b"RIFF", "image/webp"), "image/webp");
+        assert_eq!(image_type(b"?", ""), "image/jpeg");
     }
 
     #[test]
