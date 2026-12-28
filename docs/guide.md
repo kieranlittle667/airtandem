@@ -46,7 +46,12 @@ Use Tab to move forward and Shift+Tab to go back.
 
 - **Source** selects the audio to send.
 - **Now playing** is a read-only field. Use the arrow keys to review the track details.
-- **Speakers** lists each device, its connection type and its state. For example, “Kitchen, AirPlay, on, volume 25” means the kitchen speaker is connected and its volume is set to 25. AirTandem omits the volume when it doesn't know it.
+- **Speakers** lists each device, its connection type and its state. For example, “Kitchen, AirPlay, on, volume 25” means the kitchen speaker is connected and its volume is set to 25. If an AirPlay speaker's volume hasn't been set in AirTandem yet, it says “volume not set”. Other speakers say “volume unknown” until they report it.
+
+  An AirPlay speaker that's off may also say one of these:
+  - “password protected”: it needs a password, and AirTandem asks for it when you turn the speaker on.
+  - “password saved”: AirTandem has a password for it.
+  - “same Apple Account only”: it only accepts devices signed in to its owner's Apple Account, so AirTandem can't play to it. See [Apple TVs and Macs](#apple-tvs-and-macs).
 - **Volume** and **Delay in milliseconds** apply to the selected speaker.
 
 The status bar shows the last message. AirTandem also sends status announcements to screen readers.
@@ -126,7 +131,7 @@ UPnP, Google Cast and this computer's speakers can't send commands back.
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
 
 - For UPnP and Google Cast speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
-- AirPlay speakers can't tell AirTandem their volume, so AirTandem leaves it alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. After that, AirTandem remembers the volume and sets it each time the speaker turns on. The speaker's own volume buttons only work in AirTandem once it knows the volume.
+- AirPlay speakers can't tell AirTandem their volume, so AirTandem leaves it alone until you set one. Until then, the slider starts at 20 and the row says “volume not set”, and nothing is sent until you move the slider. After that, AirTandem remembers the volume and sets it each time the speaker turns on. The speaker's own volume buttons only work in AirTandem once it knows the volume.
 - For speakers on this computer, AirTandem sets the level itself, and remembers it between runs. The Windows volume still applies as well.
 
 ## Lining up speakers with a delay
@@ -255,7 +260,7 @@ If this computer has only one output device, there's nowhere else to send the ap
 
 ### The volume shortcut does nothing
 
-If an AirPlay speaker is on but its row has no volume, move the **Volume** slider to set an initial level. The global volume keys skip speakers with unknown levels. For UPnP and Cast, wait until the speaker connects and reports its volume.
+If an AirPlay speaker is on but its row says “volume not set”, move the **Volume** slider to set an initial level. The global volume keys skip speakers with unknown levels. For UPnP and Cast, wait until the speaker connects and reports its volume.
 
 ### I still need help
 
