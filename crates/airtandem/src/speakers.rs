@@ -506,7 +506,14 @@ pub fn connect(
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
             match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
-                Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
+                Ok(session) => {
+                    // A Sonos doesn't send its volume when it starts, but it can be asked over UPnP,
+                    // where the scale is the same.
+                    let ask = device.sonos && airplay_volume.is_none();
+                    let volume = fallback.filter(|_| ask).and_then(|renderer| renderer.volume());
+                    tracing::debug!(speaker = %device.name, ask, ?volume, "volume when it was turned on");
+                    Ok((Link::AirPlay(Box::new(session)), volume))
+                }
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
                     closer.close();
