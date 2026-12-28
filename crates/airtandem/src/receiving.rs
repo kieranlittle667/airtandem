@@ -106,7 +106,7 @@ impl Inner {
             return Ok(());
         }
         let hub = Hub::new();
-        let mut output = LocalOutput::start(None, hub.tap(0), self.gain.clone(), 0)?;
+        let mut output = LocalOutput::start(None, hub.tap(0), self.gain.clone())?;
         playback.started.store(true, Ordering::Release);
         (self.told)(Event::Started);
         let mut resampler = Resampler::new(stream.rate());
@@ -118,7 +118,7 @@ impl Inner {
             }
             if hub.taps() == 0 {
                 // The device went away, so carry on with whichever is the default now.
-                output = LocalOutput::start(None, hub.tap(0), self.gain.clone(), 0)?;
+                output = LocalOutput::start(None, hub.tap(0), self.gain.clone())?;
             }
             resampler.convert(&samples, &mut converted);
             if stream.is_finite() {

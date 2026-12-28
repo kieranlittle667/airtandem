@@ -14,7 +14,7 @@ use airtandem_airplay::remote::{Remote, RemoteCommand};
 use airtandem_audio::{
     Adjustments, Hub,
     effects::{BANDS, MAX_GAIN_DB},
-    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Source},
+    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Silencer, Source},
 };
 use wx_utils::{menu_label, post_to_ui, window_geometry};
 use wxdragon::prelude::*;
@@ -44,6 +44,7 @@ const ID_SOUND: i32 = 10_013;
 const ID_RECEIVE: i32 = 10_014;
 const ID_UPDATE: i32 = 10_015;
 const ID_UPDATE_AT_START: i32 = 10_016;
+const ID_SILENCE: i32 = 10_017;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -99,6 +100,8 @@ pub struct State {
     pub dir: PathBuf,
     hub: Arc<Hub>,
     capture: Option<Capture>,
+    /// Keeps the app being sent silent on this computer, if that's turned on.
+    silencer: Option<Silencer>,
     sources: Vec<SourceEntry>,
     speakers: Vec<Speaker>,
     /// How many times a network speaker has been turned on, to tell the attempts apart.
@@ -110,9 +113,6 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
-    /// The speaker last told that a new delay waits until it's turned on again, so it's only
-    /// said once while its delay is changed.
-    delay_note_for: Option<String>,
     /// Takes play, pause and volume requests from AirPlay speakers.
     remote: Option<Remote>,
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
@@ -172,6 +172,7 @@ fn menu_bar() -> MenuBar {
     let source = Menu::builder().build();
     source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
     source.append(ID_SOUND, &menu_label("Sound adjustments...", "Ctrl+E"), "", ItemKind::Normal);
+    source.append(ID_SILENCE, "Silence the source on this computer", "", ItemKind::Check);
     let speakers = Menu::builder().build();
     speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
     speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
@@ -258,6 +259,7 @@ impl App {
                 dir,
                 hub,
                 capture: None,
+                silencer: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
                 attempts: 0,
@@ -266,7 +268,6 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
-                delay_note_for: None,
                 remote: None,
                 remotes: Arc::default(),
                 muted: HashMap::new(),
@@ -285,12 +286,14 @@ impl App {
             window_geometry::WindowGeometry { rect: saved.map(|[x, y, w, h]| Rect::new(x, y, w, h)), maximized },
         );
         app.frame.show(true);
+        app.start_silencer();
         app.refresh_sources();
         app.start_remote();
         app.start_tray();
         app.use_hotkeys(hotkeys_on, false);
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
+            bar.check_item(ID_SILENCE, app.state.borrow().settings.silence_source);
             if update::available() {
                 bar.check_item(ID_UPDATE_AT_START, !app.state.borrow().settings.updates_off);
             }
@@ -301,6 +304,14 @@ impl App {
         }
         app.list.set_focus();
         app
+    }
+
+    /// Starts what silences apps, which first puts back the volume of any left silent last time.
+    fn start_silencer(&self) {
+        match Silencer::start() {
+            Ok(silencer) => self.state.borrow_mut().silencer = Some(silencer),
+            Err(error) => tracing::warn!(%error, "couldn't start what silences the source"),
+        }
     }
 
     /// Starts listening for AirPlay speakers' play, pause and volume buttons.
@@ -487,12 +498,9 @@ impl App {
 
     /// A button pressed on an AirPlay speaker.
     fn remote_command(&self, command: RemoteCommand, remote: u32) {
-        let index = self
-            .state
-            .borrow()
-            .speakers
-            .iter()
-            .position(|s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remote == remote));
+        let index = self.state.borrow().speakers.iter().position(
+            |s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remotes.contains(&remote)),
+        );
         let Some(index) = index else { return };
         let media = match command {
             RemoteCommand::PlayPause => MediaCommand::PlayPause,
@@ -501,18 +509,28 @@ impl App {
             RemoteCommand::Stop => MediaCommand::Stop,
             RemoteCommand::Next => MediaCommand::Next,
             RemoteCommand::Previous => MediaCommand::Previous,
-            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Mute => {
-                let (id, current) = {
+            RemoteCommand::VolumeUp | RemoteCommand::VolumeDown | RemoteCommand::Volume(_) | RemoteCommand::Mute => {
+                let (id, current, asks) = {
                     let state = self.state.borrow();
-                    let id = state.speakers[index].id.clone();
-                    let volume = state.settings.speaker(&id).airplay_volume;
-                    (id, volume)
+                    let speaker = &state.speakers[index];
+                    let current = speaker.shown_volume(&state.settings.speaker(&speaker.id));
+                    let asks = matches!(&speaker.kind, Kind::AirPlay { device, .. } if device.sonos);
+                    (speaker.id.clone(), current, asks)
                 };
+                if let RemoteCommand::Volume(volume) = command
+                    && !asks
+                {
+                    self.airplay_volume_reported(index, volume);
+                    return;
+                }
                 let unmute = self.state.borrow().muted.get(&id).copied();
                 let volume = match (command, current) {
                     // The speaker's mute button turns it off and on again.
                     (RemoteCommand::Mute, _) if unmute.is_some() => unmute.unwrap_or(0),
                     (RemoteCommand::Mute, Some(current)) if current > 0 => 0,
+                    // Already here, such as when the speaker repeats what it was just sent.
+                    (RemoteCommand::Volume(volume), Some(current)) if volume == current => return,
+                    (RemoteCommand::Volume(volume), _) => volume,
                     (RemoteCommand::VolumeUp, Some(current)) => current.saturating_add(5).min(100),
                     (RemoteCommand::VolumeDown, Some(current)) => current.saturating_sub(5),
                     // Without a volume to step from, a guess could be far louder than now.
@@ -532,6 +550,20 @@ impl App {
             }
         };
         self.control_source(media);
+    }
+
+    /// An AirPlay speaker's volume has changed. Sending it back could change it again, so it's only
+    /// shown.
+    fn airplay_volume_reported(&self, index: usize, volume: u8) {
+        {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
+            let speaker = &mut state.speakers[index];
+            tracing::debug!(speaker = %speaker.name, volume, "a speaker reported its volume");
+            speaker.airplay_volume_reported(volume, &state.settings.speaker(&speaker.id));
+        }
+        self.refresh_row(index);
+        self.show_volume(index);
     }
 
     fn bind(&self) {
@@ -644,6 +676,7 @@ impl App {
             }
             ID_SOURCE => self.source.set_focus(),
             ID_SOUND => self.sound_dialog(),
+            ID_SILENCE => self.toggle_silence(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
             ID_VOLUME_UP => self.nudge_volume(5),
@@ -818,7 +851,33 @@ impl App {
 
     // Sources.
 
+    /// Turns silencing the source on this computer on or off.
+    fn toggle_silence(&self) {
+        let on = {
+            let mut state = self.state.borrow_mut();
+            state.settings.silence_source = !state.settings.silence_source;
+            state.settings.silence_source
+        };
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_SILENCE, on);
+        }
+        self.save_settings();
+        self.restart_capture();
+        let is_app = matches!(self.track_source(), TrackSource::App { name, .. } if !audio::is_screen_reader(&name));
+        self.say(match (on, is_app) {
+            (false, _) => "The source will be heard on this computer.",
+            (true, true) => "The source will be silent on this computer while a speaker is on.",
+            (true, false) => {
+                "This source can't be silenced on this computer. Choose an app other than a screen reader."
+            }
+        });
+    }
+
     fn refresh_sources(&self) {
+        // An app opened since may still have its volume turned down from before.
+        if let Some(silencer) = &self.state.borrow().silencer {
+            silencer.tidy();
+        }
         let mut entries =
             vec![SourceEntry { key: "system".into(), label: "All system audio".into(), source: Source::System }];
         match audio::apps() {
@@ -917,7 +976,14 @@ impl App {
             return false;
         };
         let hub = Arc::clone(&self.state.borrow().hub);
-        match Capture::start(source, hub) {
+        let silenced = match self.track_source() {
+            TrackSource::App { name, pid } if !audio::is_screen_reader(&name) => {
+                let state = self.state.borrow();
+                state.silencer.as_ref().filter(|_| state.settings.silence_source).map(|s| s.silence(pid))
+            }
+            _ => None,
+        };
+        match Capture::start_silenced(source, hub, silenced) {
             Ok(capture) => {
                 self.state.borrow_mut().capture = Some(capture);
                 true
@@ -984,8 +1050,9 @@ impl App {
     /// Takes in the speakers a search found: this computer's devices, or the network's.
     fn found(&self, network: Option<Vec<Kind>>, local: Vec<audio::Device>) {
         let finished = network.is_some();
-        let count = {
-            let mut state = self.state.borrow_mut();
+        let (count, replaced) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
             let is_local = |s: &Speaker| s.kind.is_local();
             let fresh: Vec<Speaker> = match network {
                 Some(network) => network.into_iter().map(Speaker::new).collect(),
@@ -997,25 +1064,52 @@ impl App {
                 .into_iter()
                 .filter(|s| s.is_on() || is_local(s) == finished)
                 .collect();
-            for speaker in fresh {
-                if !kept.iter().any(|k| k.id == speaker.id) {
-                    kept.push(speaker);
+            let replaced = speakers::add_found(&mut kept, fresh);
+            for (_, half) in &replaced {
+                if let Some(volume) = state.muted.remove(&half.id) {
+                    state.settings.speaker_mut(&half.id).airplay_volume = Some(volume);
                 }
             }
+            speakers::reconnect_as_pairs(&kept, &mut state.reconnect);
             kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             state.speakers = kept;
             if finished {
                 state.searching = false;
             }
-            state.speakers.len()
+            (state.speakers.len(), replaced)
         };
         self.refresh_rows();
+        self.restart_as_pairs(replaced);
         self.reconnect_found();
         if finished {
             let noun = if count == 1 { "speaker" } else { "speakers" };
             self.say(&format!("Found {count} {noun}."));
         } else {
             self.frame.set_status_text("Searching for network speakers", 0);
+        }
+    }
+
+    /// Turns on the pair of each HomePod that was on by itself, once that one has stopped.
+    fn restart_as_pairs(&self, replaced: Vec<(String, Speaker)>) {
+        let mut pairs: HashMap<String, Vec<Link>> = HashMap::new();
+        for (pair, half) in replaced {
+            let links = pairs.entry(pair).or_default();
+            if let Power::On(link) = half.state {
+                links.push(link);
+            }
+        }
+        for (pair, links) in pairs {
+            let _ = thread::Builder::new().name("pair".into()).spawn(move || {
+                links.into_iter().for_each(Link::stop);
+                post_to_ui(move || {
+                    with_app(|app| {
+                        let index = app.index_of(&pair).filter(|i| !app.state.borrow().speakers[*i].is_on());
+                        if let Some(index) = index {
+                            app.turn_on(index);
+                        }
+                    });
+                });
+            });
         }
     }
 
@@ -1145,14 +1239,16 @@ impl App {
         if !self.ensure_capture() {
             return;
         }
-        let (id, name, kind, saved) = {
+        let (id, name, kind, saved, delay) = {
             let state = self.state.borrow();
             let speaker = &state.speakers[index];
-            (speaker.id.clone(), speaker.name.clone(), speaker.kind.clone(), state.settings.speaker(&speaker.id))
+            let saved = state.settings.speaker(&speaker.id);
+            speaker.delay.set(saved.delay_ms);
+            (speaker.id.clone(), speaker.name.clone(), speaker.kind.clone(), saved, speaker.delay.clone())
         };
         let hub = Arc::clone(&self.state.borrow().hub);
         match kind {
-            Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, saved.delay_ms) {
+            Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, delay) {
                 Ok(link) => {
                     self.state.borrow_mut().speakers[index].state = Power::On(link);
                     self.refresh_row(index);
@@ -1180,11 +1276,11 @@ impl App {
                 let source = self.track_source();
                 let started = thread::Builder::new().name("connect".into()).spawn(move || {
                     // What's playing goes to the speaker as it starts, so read it if it isn't known.
-                    // Cover art is only read while an AirPlay speaker is on, so it may be missing.
-                    let artwork = matches!(kind, Kind::AirPlay { .. });
+                    // Cover art is only read while a speaker that shows it is on, so it may be missing.
+                    let artwork = kind.shows_artwork();
                     let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
                     let track = if known_enough { known } else { source.read(true) };
-                    let result = speakers::connect(kind, hub, saved, password, &track);
+                    let result = speakers::connect(kind, hub, delay, saved.airplay_volume, password, &track);
                     post_to_ui(move || with_app(|app| app.connected(&id, attempt, result, &track)));
                 });
                 if started.is_err() {
@@ -1215,6 +1311,8 @@ impl App {
                     // The track may have changed while it was connecting.
                     if state.track != NowPlaying::default() && !state.track.same_track(sent) {
                         link.set_track(&state.track);
+                    } else if let Some(playing) = state.track.playing.filter(|p| sent.playing != Some(*p)) {
+                        link.set_playing(playing);
                     }
                     let speaker = &mut state.speakers[index];
                     speaker.state = Power::On(link);
@@ -1327,6 +1425,9 @@ impl App {
                 }
             } else if speaker.uses_airplay() {
                 state.settings.speaker_mut(&speaker.id).airplay_volume = Some(volume);
+                // What it reported before no longer counts.
+                speaker.volume = None;
+                tracing::debug!(speaker = %speaker.name, volume, "setting an AirPlay speaker's volume");
                 if let Power::On(Link::AirPlay(session)) = &speaker.state {
                     session.set_volume(volume);
                 }
@@ -1376,25 +1477,13 @@ impl App {
     fn delay_changed(&self) {
         let Some(index) = self.selected() else { return };
         let delay = u32::try_from(self.delay.value().max(0)).unwrap_or(0);
-        let (on, told) = {
+        {
             let mut state = self.state.borrow_mut();
             let id = state.speakers[index].id.clone();
             state.settings.speaker_mut(&id).delay_ms = delay;
-            let on = state.speakers[index].is_on();
-            let told = state.delay_note_for.as_deref() == Some(id.as_str());
-            if on {
-                state.delay_note_for = Some(id);
-            }
-            (on, told)
-        };
-        self.save_settings();
-        let note = "The new delay applies the next time this speaker is turned on.";
-        if on && !told {
-            // Said once, so it doesn't talk over the value at every step.
-            self.say(note);
-        } else if on {
-            self.frame.set_status_text(note, 0);
+            state.speakers[index].delay.set(delay);
         }
+        self.save_settings();
     }
 
     fn tick(&self) {
@@ -1406,9 +1495,11 @@ impl App {
                 .speakers
                 .iter()
                 .filter_map(|s| match &s.state {
-                    Power::On(Link::AirPlay(session)) => Some(session.active_remote),
+                    Power::On(Link::AirPlay(session)) => Some(&session.active_remotes),
                     _ => None,
                 })
+                .flatten()
+                .copied()
                 .collect();
             *state.remotes.lock().unwrap_or_else(PoisonError::into_inner) = on;
         }
@@ -1587,6 +1678,14 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.reading_track = false;
             let changed = !track.same_track(&state.track) || !state.track_shown;
+            if !changed && track.playing != state.track.playing {
+                state.track.playing = track.playing;
+                for speaker in &state.speakers {
+                    if let (Power::On(link), Some(playing)) = (&speaker.state, track.playing) {
+                        link.set_playing(playing);
+                    }
+                }
+            }
             if changed {
                 state.track = track.clone();
                 state.track_shown = true;
@@ -1647,6 +1746,8 @@ impl App {
             on.dedup();
             state.settings.reconnect = on;
             state.capture = None;
+            // Waits until every volume is put back.
+            state.silencer = None;
             std::mem::take(&mut state.speakers)
                 .into_iter()
                 .filter_map(|s| match s.state {

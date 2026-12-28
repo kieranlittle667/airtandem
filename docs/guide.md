@@ -8,6 +8,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [Getting started](#getting-started)
 - [The main window](#the-main-window)
 - [Choosing what to send](#choosing-what-to-send)
+- [Silencing the source on this computer](#silencing-the-source-on-this-computer)
 - [Turning speakers on and off](#turning-speakers-on-and-off)
 - [Kinds of speaker](#kinds-of-speaker)
 - [What's playing](#whats-playing)
@@ -65,6 +66,20 @@ If a refresh can't find your selected app or input, AirTandem pauses streaming a
 
 To choose a different source, press **Ctrl+L**. Each arrow key changes the source immediately. Press **Ctrl+Shift+T** to turn off all speakers before browsing if you want to avoid sharing other sounds.
 
+## Silencing the source on this computer
+
+To hear an app only on your speakers, choose **Source**, **Silence the source on this computer**. While a speaker is on, the app is silent on this computer and everything else, such as your screen reader, is heard as usual. This is off by default, and AirTandem remembers it.
+
+- It only works when an app is the source. All system audio and inputs aren't affected.
+- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. Pause it first if you don't want that.
+- Screen readers are never silenced, even if you choose one as the source.
+- Your speakers on this computer still play if you turn them on in the Speakers list.
+- If you change this while a speaker is on, you'll hear a short gap in the sound.
+
+AirTandem does this by turning the app's volume in Windows almost all the way down, and turning up what it sends by as much. The volume mixer shows the app at 0 meanwhile. If you change it there, the speakers follow and the app is silenced again.
+
+If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, within a few seconds of the app being open, or raise it in the volume mixer.
+
 ## Turning speakers on and off
 
 In the Speakers list, press Space or Enter to turn the selected speaker on or off. Ctrl+T does the same from anywhere in the window. Double-clicking a speaker also works.
@@ -81,10 +96,16 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 
 ## Kinds of speaker
 
-- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on.
+- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on. Sonos speakers need UDP ports 319 and 320 on this computer, so allow AirTandem through your firewall. Another program using those ports can stop them connecting.
 - **Google Cast**: Chromecasts, Google Nest speakers and speakers with Chromecast built in.
 - **UPnP**: UPnP and DLNA players that don't offer AirPlay.
 - **This computer**: sound devices on this computer, including Bluetooth headphones and speakers that Windows has connected.
+
+### HomePod stereo pairs
+
+Two HomePods set up as a stereo pair in Apple's Home app are listed once, under the pair's name, such as "Office, AirPlay stereo pair, off". Turning the pair on plays the left side on one and the right side on the other, in step. Volume and delay apply to both. To swap left and right, use the pair's audio settings in the Home app.
+
+AirTandem only turns a pair on if it can reach both HomePods. If only one is listed, without the words "stereo pair", check that the other is on, then press F5.
 
 ### AirPlay passwords
 
@@ -98,7 +119,7 @@ An Apple TV may only accept devices that have paired with it by entering a code 
 
 ## What's playing
 
-AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on.
+AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on. Google Cast devices keep showing that track, as Google's receiver can't change it without interrupting the sound. To update it, turn the device off and on again.
 
 AirTandem can read what's playing from:
 
@@ -117,27 +138,36 @@ While an AirPlay speaker is on, its own play, pause, next and previous buttons, 
 - For all system audio, the command goes to whichever app Windows shows in its media controls.
 - Inputs can't be controlled.
 
-Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjust it in steps of 5.
+Once you've set the AirPlay volume in AirTandem, compatible volume buttons adjust it in steps of 5. Sonos and some other speakers send their new volume instead, and AirTandem shows it in the Speakers list.
 
 UPnP, Google Cast and this computer's speakers can't send commands back.
+
+### HomePod touch and Siri
+
+Tap the top of a HomePod to pause or resume, double-tap for the next track, and triple-tap for the previous one. With a stereo pair, either HomePod works. The sound takes two to three seconds to follow, as the HomePod first plays what it has already received.
+
+You can also ask Siri on the HomePod to pause, resume, or go to the next or previous track. To carry on after pausing, say “resume”. If you say “play”, Siri may start something from Apple Music instead, which disconnects the HomePod from AirTandem. The same can happen with “resume” after you've asked Siri to stop. The HomePod doesn't tell AirTandem about these requests. To carry on after “stop”, press play in the source app or press Ctrl+Alt+Shift+P.
 
 ## Volume
 
 The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arrow keys, Page Up and Page Down, or Home and End when the slider has focus. From anywhere in the window, Ctrl+Up and Ctrl+Down change it by 5.
 
 - For UPnP and Google Cast speakers, this is the speaker's own volume, so it's the same volume its own app shows. It's only available once the speaker is on.
-- AirPlay speakers can't tell AirTandem their volume, so AirTandem leaves it alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. After that, AirTandem remembers the volume and sets it each time the speaker turns on. The speaker's own volume buttons only work in AirTandem once it knows the volume.
+- Some AirPlay speakers send AirTandem their volume. Sonos does so when it turns on and when it changes. A Denon does so about every 25 seconds, and its scale is slightly different, so AirTandem ignores differences of 3 or less. AirTandem remembers a volume changed on a Sonos, but not one changed on another speaker. It can't ask speakers that don't send it, so it leaves their volume alone until you set one. Until then, the slider starts at 20 and the row shows no volume, and nothing is sent until you move the slider. Once it knows the volume, AirTandem remembers it and sets it each time the speaker turns on. Buttons that only ask for louder or quieter don't work until AirTandem knows the volume.
 - For speakers on this computer, AirTandem sets the level itself, and remembers it between runs. The Windows volume still applies as well.
 
 ## Lining up speakers with a delay
 
 Network speakers buffer audio before they play, and different makes buffer different amounts. AirPlay typically adds a couple of seconds. UPnP and Google Cast speakers can lag several seconds, and speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
 
+Sonos speakers can play slightly later than other AirPlay speakers and receivers. In testing, a delay of 300 milliseconds on a Denon CEOL and a Yamaha R-N803D kept them in step with a pair of Sonos Era 100s. That's a good starting point, but your setup may be different.
+
 1. Select the speaker that plays first, which is usually one on this computer.
 2. Move to Delay in milliseconds and enter a value from 0 to 5000. For example, if the PC plays half a second before the kitchen speaker, set the PC delay to 500.
-3. Turn the speaker off and on again. A new delay only applies the next time a speaker is turned on.
+3. Press Tab to leave the box. If the speaker is on, the new delay applies while it's playing. You'll hear a short gap or skip once the audio already sent to the speaker has played: about two seconds later for AirPlay, and longer for UPnP and Google Cast.
+4. Listen again, and adjust the delay until the speakers are in step.
 
-AirTandem remembers each speaker's delay. Set it to 0 and reconnect to remove the extra delay. Timing can vary between devices, so exact synchronisation isn't guaranteed.
+AirTandem remembers each speaker's delay. Set it to 0 to remove the extra delay. Timing can vary between devices, so exact synchronisation isn't guaranteed.
 
 ## Equaliser and balance
 
@@ -241,7 +271,9 @@ Press **Ctrl+Shift+T** in AirTandem. Start playback in your music app, press **F
 
 ### I hear the app on this computer as well as the speakers
 
-AirTandem can't mute an app on this computer while it's being sent. Muting it in Windows would silence what goes to the speakers too. AirTandem still captures an app whichever output device it plays on, though, so if you have an output you don't listen to, you can send the app there:
+Choose the app as the source, then tick **Silence the source on this computer** in the **Source** menu. See [Silencing the source on this computer](#silencing-the-source-on-this-computer). Don't mute the app in Windows, as that silences the speakers too.
+
+If that doesn't work for an app, and you have an output you don't listen to, you can send the app there instead. AirTandem captures an app whichever output device it plays on:
 
 1. Press **Windows+R**, type `ms-settings:apps-volume` and press **Enter** to open the volume mixer in Settings.
 2. Find the app in the list of apps and expand it.
@@ -278,7 +310,7 @@ Reproduce the problem, then exit and start AirTandem normally to return to the u
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
 - Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs).
-- AirTandem can't mute an app on this computer while sending it. See [I hear the app on this computer as well as the speakers](#i-hear-the-app-on-this-computer-as-well-as-the-speakers) for a workaround.
+- AirTandem can silence an app on this computer while sending it, but not all system audio, inputs or screen readers.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
 - When you close AirTandem, it tells network speakers to stop. If the computer goes to sleep or loses its connection instead, the speakers stop once their buffer runs out.
