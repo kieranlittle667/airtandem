@@ -56,6 +56,10 @@ impl AirPlayDevice {
         ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
     }
 
+    pub fn is_apple_tv(&self) -> bool {
+        self.model.starts_with("AppleTV")
+    }
+
     /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1 or 2 forces one, for
     /// testing.
     fn versions(&self) -> Vec<Version> {

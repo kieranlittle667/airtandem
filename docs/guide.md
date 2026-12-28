@@ -92,9 +92,9 @@ If an AirPlay speaker needs a password, AirTandem asks for it the first time you
 
 ### Apple TVs and Macs
 
-Apple TVs and Macs only accept AirTandem if they let anyone on the network play to them. On an Apple TV, this is under Settings, AirPlay and HomeKit, Allow Access. On a trusted home network, choose Anyone on the Same Network. On a Mac, it's under System Settings, General, AirDrop & Handoff, Allow AirPlay for. Choose Anyone on the Same Network or Everyone.
+A Mac only accepts AirTandem if it lets anyone on the network play to it. On the Mac, open System Settings, General, AirDrop & Handoff, and set Allow AirPlay for to Anyone on the Same Network or Everyone. A Mac set to Current User only accepts devices signed in to the same Apple Account, which AirTandem can't be. If you turn on a Mac set like this, AirTandem shows a message saying which setting to change.
 
-A Mac set to Current User only accepts devices signed in to the same Apple Account, which AirTandem can't be. If you turn on a Mac set like this, or an Apple TV that only accepts devices it has paired with, AirTandem shows a message saying which setting to change, instead of a general error.
+An Apple TV may only accept devices that have paired with it by entering a code shown on the TV. AirTandem can't do this yet, and shows a message saying so. This can happen even if Allow Access, under Settings, AirPlay and HomeKit, is set to Anyone on the Same Network.
 
 ## What's playing
 
@@ -277,7 +277,7 @@ Reproduce the problem, then exit and start AirTandem normally to return to the u
 ## Known limitations
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
-- Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs) for the setting to change.
+- Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs).
 - AirTandem can't mute an app on this computer while sending it. See [I hear the app on this computer as well as the speakers](#i-hear-the-app-on-this-computer-as-well-as-the-speakers) for a workaround.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
