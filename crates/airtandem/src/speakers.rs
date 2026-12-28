@@ -124,7 +124,8 @@ impl Speaker {
         match self.state {
             State::Off => false,
             State::Connecting(_) => self.kind.shows_artwork(),
-            State::On(ref link) => matches!(link, Link::AirPlay(_) | Link::Cast(_)),
+            // A Cast device only shows what it was given when it started.
+            State::On(ref link) => matches!(link, Link::AirPlay(_)),
         }
     }
 
@@ -200,10 +201,8 @@ impl Link {
 
     /// Passes on what's playing, to speakers that can show it while they play.
     pub fn set_track(&self, track: &NowPlaying) {
-        match self {
-            Self::AirPlay(session) => session.set_metadata(airplay_metadata(track)),
-            Self::Cast(link) => link.set_track(track),
-            Self::Upnp(_) | Self::Local { .. } => {}
+        if let Self::AirPlay(session) = self {
+            session.set_metadata(airplay_metadata(track));
         }
     }
 }
@@ -291,31 +290,7 @@ impl NetworkLink {
 /// A Cast device playing our stream.
 pub struct CastLink {
     pub session: airtandem_cast::Session,
-    served: Served,
-    /// Where the device fetches the cover art from.
-    artwork: Mutex<Option<String>>,
-}
-
-impl CastLink {
-    fn set_track(&self, track: &NowPlaying) {
-        let artwork = self.served.publish_artwork(track);
-        if let Err(error) = self.session.set_metadata(&cast_metadata(track, artwork.clone())) {
-            tracing::debug!(%error, "couldn't tell the device what's playing");
-        }
-        let old = std::mem::replace(&mut *self.artwork.lock().unwrap_or_else(PoisonError::into_inner), artwork);
-        if let Some(old) = old {
-            self.served.relay.withdraw(&old);
-        }
-    }
-}
-
-fn cast_metadata(track: &NowPlaying, image_url: Option<String>) -> airtandem_cast::Metadata {
-    airtandem_cast::Metadata {
-        title: or_default(&track.title),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
-        image_url,
-    }
+    _served: Served,
 }
 
 /// Whether the speaker's current track is our stream. If it can't say, it's assumed to be, since
@@ -404,12 +379,16 @@ fn connect_cast(
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
     let served = Served::start(IpAddr::V4(device.address), hub, delay_ms)?;
-    let artwork = served.publish_artwork(track);
-    let metadata = cast_metadata(track, artwork.clone());
+    let metadata = airtandem_cast::Metadata {
+        title: or_default(&track.title),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        image_url: served.publish_artwork(track),
+    };
     let session =
         airtandem_cast::Session::start(device, &served.url, "audio/wav", &metadata).map_err(|e| e.to_string())?;
     let volume = session.volume();
-    Ok((Link::Cast(Box::new(CastLink { session, served, artwork: Mutex::new(artwork) })), volume))
+    Ok((Link::Cast(Box::new(CastLink { session, _served: served })), volume))
 }
 
 pub enum ConnectError {
