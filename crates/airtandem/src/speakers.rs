@@ -32,6 +32,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether it may show cover art.
+    pub fn shows_artwork(&self) -> bool {
+        matches!(self, Self::AirPlay { .. } | Self::Cast(_))
+    }
+
     /// What the speaker list calls it.
     fn describe(&self) -> &'static str {
         match self {
@@ -136,7 +141,8 @@ impl Speaker {
     pub fn shows_artwork(&self) -> bool {
         match self.state {
             State::Off => false,
-            State::Connecting(_) => matches!(self.kind, Kind::AirPlay { .. }),
+            State::Connecting(_) => self.kind.shows_artwork(),
+            // A Cast device only shows what it was given when it started.
             State::On(ref link) => matches!(link, Link::AirPlay(_)),
         }
     }
@@ -291,6 +297,19 @@ impl Served {
         let url = relay.publish("audio/wav", "wav", open).map_err(|e| e.to_string())?;
         Ok(Self { url, relay, closers })
     }
+
+    /// Serves the track's cover art, if it has any, and returns where.
+    fn publish_artwork(&self, track: &NowPlaying) -> Option<String> {
+        let (kind, picture) = track.artwork.clone()?;
+        let extension = kind.strip_prefix("image/").unwrap_or_default().to_owned();
+        let picture: Arc<[u8]> = picture.into();
+        let open: Open = Arc::new(move || {
+            tracing::debug!(bytes = picture.len(), "sending the cover art");
+            let length = Some(picture.len() as u64);
+            Ok(Body { reader: Box::new(std::io::Cursor::new(Arc::clone(&picture))), length })
+        });
+        self.relay.publish(&kind, &extension, open).ok()
+    }
 }
 
 impl Drop for Served {
@@ -422,7 +441,7 @@ fn connect_cast(
         title: or_default(&track.title),
         artist: track.artist.clone(),
         album: track.album.clone(),
-        image_url: None,
+        image_url: served.publish_artwork(track),
     };
     let session =
         airtandem_cast::Session::start(device, &served.url, "audio/wav", &metadata).map_err(|e| e.to_string())?;
