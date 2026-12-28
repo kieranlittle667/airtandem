@@ -11,7 +11,7 @@ use std::{
 
 use airtandem_airplay::AirPlayDevice;
 use airtandem_audio::{
-    Hub, TapCloser, WavStream,
+    Delay, Hub, TapCloser, WavStream,
     windows::{Device, Gain, LocalOutput, NowPlaying},
 };
 use airtandem_cast::CastDevice;
@@ -63,13 +63,18 @@ pub enum State {
 /// How long after a volume is set here the speaker may still report the old one.
 const VOLUME_SETTLES: Duration = Duration::from_secs(3);
 
+/// How far from the volume set here an AirPlay speaker's own report can be and still mean the same.
+/// A Denon given 17 reports 14.
+const REPORT_SLACK: u8 = 3;
+
 pub struct Speaker {
     /// Stays the same between runs, so settings can be kept for it.
     pub id: String,
     pub name: String,
     pub kind: Kind,
     pub state: State,
-    /// A UPnP or Cast speaker's own volume, once read.
+    /// A UPnP or Cast speaker's own volume, once read, or one an AirPlay speaker reported that isn't
+    /// what was set here.
     pub volume: Option<u8>,
     /// A volume waiting to be sent to a UPnP speaker.
     pub pending_volume: Option<u8>,
@@ -77,6 +82,8 @@ pub struct Speaker {
     pub sending_volume: bool,
     /// When its volume was last set here.
     pub volume_set: Option<Instant>,
+    /// How far it's held back, which can change while it plays.
+    pub delay: Delay,
 }
 
 impl Speaker {
@@ -96,6 +103,7 @@ impl Speaker {
             pending_volume: None,
             sending_volume: false,
             volume_set: None,
+            delay: Delay::default(),
         }
     }
 
@@ -139,15 +147,23 @@ impl Speaker {
     }
 
     /// The volume to show, if it's known: AirTandem's own for this computer's speakers, the one
-    /// set in AirTandem for AirPlay speakers, otherwise the speaker's own.
+    /// set in AirTandem for AirPlay speakers unless they've reported another, otherwise the speaker's
+    /// own.
     pub fn shown_volume(&self, saved: &SpeakerSettings) -> Option<u8> {
         if self.kind.keeps_volume() {
             Some(saved.volume)
         } else if self.uses_airplay() {
-            saved.airplay_volume
+            self.volume.or(saved.airplay_volume)
         } else {
             self.volume
         }
+    }
+
+    /// An AirPlay speaker says it has changed to `volume`. It's only shown, never saved or sent
+    /// back, as the speaker may not use quite the same scale.
+    pub fn airplay_volume_reported(&mut self, volume: u8, saved: &SpeakerSettings) {
+        let same = saved.airplay_volume.is_some_and(|set| set.abs_diff(volume) <= REPORT_SLACK);
+        self.volume = (!same).then_some(volume);
     }
 
     /// The row the speaker list shows.
@@ -259,12 +275,12 @@ struct Served {
 }
 
 impl Served {
-    fn start(player: IpAddr, hub: Arc<Hub>, delay_ms: u32) -> Result<Self, String> {
+    fn start(player: IpAddr, hub: Arc<Hub>, delay: Delay) -> Result<Self, String> {
         let relay = Relay::start(player).map_err(|e| format!("couldn't start serving audio: {e}"))?;
         let closers = Arc::new(Mutex::new(Some(Vec::new())));
         let opened = Arc::clone(&closers);
         let open: Open = Arc::new(move || {
-            let tap = hub.tap(delay_ms);
+            let tap = hub.tap_with(delay.clone());
             match opened.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                 Some(closers) => closers.push(tap.closer()),
                 // A request that arrived just as the speaker was turned off.
@@ -365,10 +381,10 @@ fn airplay_metadata(track: &NowPlaying) -> airtandem_airplay::Metadata {
 fn connect_upnp(
     renderer: Renderer,
     hub: Arc<Hub>,
-    delay_ms: u32,
+    delay: Delay,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
-    let served = Served::start(renderer.address, hub, delay_ms)?;
+    let served = Served::start(renderer.address, hub, delay)?;
     let link = NetworkLink { renderer, served };
     let metadata = Metadata {
         title: or_default(&track.title),
@@ -398,10 +414,10 @@ fn connect_upnp(
 fn connect_cast(
     device: &CastDevice,
     hub: Arc<Hub>,
-    delay_ms: u32,
+    delay: Delay,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
-    let served = Served::start(IpAddr::V4(device.address), hub, delay_ms)?;
+    let served = Served::start(IpAddr::V4(device.address), hub, delay)?;
     let metadata = airtandem_cast::Metadata {
         title: or_default(&track.title),
         artist: track.artist.clone(),
@@ -431,19 +447,19 @@ pub enum ConnectError {
 pub fn connect(
     kind: Kind,
     hub: Arc<Hub>,
-    saved: SpeakerSettings,
+    delay: Delay,
+    airplay_volume: Option<u8>,
     password: Option<String>,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), ConnectError> {
     match kind {
-        Kind::Upnp(renderer) => connect_upnp(*renderer, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
-        Kind::Cast(device) => connect_cast(&device, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
+        Kind::Upnp(renderer) => connect_upnp(*renderer, hub, delay, track).map_err(ConnectError::Failed),
+        Kind::Cast(device) => connect_cast(&device, hub, delay, track).map_err(ConnectError::Failed),
         Kind::AirPlay { device, fallback } => {
-            let tap = hub.tap(saved.delay_ms);
+            let tap = hub.tap_with(delay.clone());
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, saved.airplay_volume, &metadata, password.as_deref())
-            {
+            match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
                 Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
@@ -457,7 +473,7 @@ pub fn connect(
                     let failed = |reason: String| refused.unwrap_or(ConnectError::Failed(reason));
                     let Some(renderer) = fallback else { return Err(failed(error.to_string())) };
                     tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
-                    connect_upnp(*renderer, hub, saved.delay_ms, track)
+                    connect_upnp(*renderer, hub, delay, track)
                         .map_err(|upnp| failed(format!("{error}, and over UPnP {upnp}")))
                 }
             }
@@ -467,9 +483,9 @@ pub fn connect(
 }
 
 /// Starts a sound device on this computer playing the hub.
-pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay_ms: u32) -> Result<Link, String> {
+pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay: Delay) -> Result<Link, String> {
     let gain = Gain::new(f32::from(volume) / 100.0);
-    let output = LocalOutput::start(Some(device.id.clone()), hub.tap(delay_ms), gain.clone(), delay_ms)?;
+    let output = LocalOutput::start(Some(device.id.clone()), hub.tap_with(delay), gain.clone())?;
     Ok(Link::Local { output, gain })
 }
 
@@ -491,6 +507,7 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
+            sonos: false,
             partner,
         };
         let partner = partner.map(|id| Box::new(device(id, None)));
@@ -557,5 +574,33 @@ mod tests {
         let renderer = Renderer::from_location(&location.parse().unwrap()).unwrap();
         assert!(merge(vec![renderer.clone()], Vec::new(), Vec::new(), &own).is_empty());
         assert_eq!(merge(vec![renderer], Vec::new(), Vec::new(), "").len(), 1);
+    }
+
+    #[test]
+    fn a_reported_airplay_volume_is_shown_unless_its_the_one_set_here() {
+        let device = AirPlayDevice {
+            name: "Denon".into(),
+            id: "AA".into(),
+            model: "Denon CEOL".into(),
+            address: std::net::Ipv4Addr::LOCALHOST,
+            port: 7000,
+            needs_password: false,
+            plain_audio: true,
+            airplay2: true,
+            owner_only: false,
+            partner: None,
+            sonos: false,
+        };
+        let mut speaker = Speaker::new(Kind::AirPlay { device: Box::new(device), fallback: None });
+        let mut saved = SpeakerSettings::default();
+        speaker.airplay_volume_reported(15, &saved);
+        assert_eq!(speaker.shown_volume(&saved), Some(15));
+        saved.airplay_volume = Some(17);
+        // What a Denon given 17 says, over and over.
+        speaker.airplay_volume_reported(14, &saved);
+        assert_eq!(speaker.shown_volume(&saved), Some(17));
+        speaker.airplay_volume_reported(25, &saved);
+        assert_eq!(speaker.shown_volume(&saved), Some(25));
+        assert_eq!(saved.airplay_volume, Some(17));
     }
 }

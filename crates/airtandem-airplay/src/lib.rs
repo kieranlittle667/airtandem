@@ -6,12 +6,13 @@
 //! The protocol details follow pyatv and RAOP-Player.
 
 pub mod pairing;
+mod ptp;
 pub mod remote;
 mod rtsp;
 mod stream;
 
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -46,6 +47,9 @@ pub struct AirPlayDevice {
     /// The other HomePod, if this is one of a stereo pair. Each plays its own side of the stereo
     /// audio both are sent.
     pub partner: Option<Box<Self>>,
+    /// Whether Sonos made it. A volume changed on a Sonos is only a request, which does nothing
+    /// until it's sent back. Others have already changed, and sending it back can change it again.
+    pub sonos: bool,
 }
 
 impl AirPlayDevice {
@@ -59,13 +63,27 @@ impl AirPlayDevice {
         ["Mac", "iMac"].iter().any(|prefix| self.model.starts_with(prefix))
     }
 
-    /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1 or 2 forces one, for
-    /// testing.
+    /// Whether it's one of the newer Sonos speakers. They accept AirPlay 1, and AirPlay 2 without
+    /// PTP, but have played neither since Sonos updated them.
+    fn needs_ptp(&self) -> bool {
+        ["Era ", "Move 2", "Roam 2", "Arc Ultra"].iter().any(|prefix| self.model.starts_with(prefix))
+    }
+
+    /// The versions to try, best first. `AIRTANDEM_AIRPLAY_VERSION` set to 1, 2 or ptp forces one,
+    /// for testing.
     fn versions(&self) -> Vec<Version> {
         match std::env::var("AIRTANDEM_AIRPLAY_VERSION").as_deref() {
             Ok("1") => return vec![Version::One],
             Ok("2") => return vec![Version::Two],
+            Ok("ptp") => return vec![Version::TwoPtp],
             _ => {}
+        }
+        if self.needs_ptp() {
+            return vec![Version::TwoPtp];
+        }
+        // Older ones play either, but only stay in step with the newer ones if they use the same.
+        if self.sonos && self.airplay2 {
+            return vec![Version::TwoPtp, Version::One];
         }
         match (self.plain_audio, self.airplay2) {
             (true, true) if self.is_apple() => vec![Version::Two, Version::One],
@@ -79,6 +97,8 @@ impl AirPlayDevice {
 enum Version {
     One,
     Two,
+    /// AirPlay 2, with the speaker following this computer's PTP clock.
+    TwoPtp,
 }
 
 impl Version {
@@ -145,6 +165,15 @@ fn join_pairs(mut devices: Vec<AirPlayDevice>, records: &[airtandem_mdns::Found]
     joined.into_iter().map(|(_, device)| device).collect()
 }
 
+/// The receivers whose AirPlay record says Sonos made them.
+fn sonos_ids(found: &[airtandem_mdns::Found]) -> Vec<String> {
+    found
+        .iter()
+        .filter(|f| f.txt("manufacturer") == Some("Sonos"))
+        .filter_map(|f| f.txt("deviceid").map(plain_id))
+        .collect()
+}
+
 /// Looks for receivers for up to `wait`.
 pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
     let records = thread::spawn(move || airtandem_mdns::browse("_airplay._tcp.local.", wait));
@@ -168,13 +197,16 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
                 airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
                 owner_only: false,
                 partner: None,
+                sonos: false,
             }
         })
         .collect();
     let records = records.join().unwrap_or_default();
     let owner_only = owner_only_ids(&records);
+    let sonos = sonos_ids(&records);
     for device in &mut devices {
         device.owner_only = owner_only.contains(&plain_id(&device.id));
+        device.sonos = sonos.contains(&plain_id(&device.id));
     }
     let mut devices = join_pairs(devices, &records);
     devices.sort_by_key(|d| d.name.to_lowercase());
@@ -232,6 +264,11 @@ type Result<T> = std::result::Result<T, Error>;
 /// AirPlay volume in decibels: -30 to 0, or -144 for silence.
 fn volume_db(volume: u8) -> f32 {
     if volume == 0 { -144.0 } else { -30.0 + 30.0 * f32::from(volume.min(100)) / 100.0 }
+}
+
+/// The volume from 0 to 100 for one in decibels.
+fn volume_from_db(db: f32) -> u8 {
+    ((db + 30.0) / 30.0 * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
 fn check(response: &Response, what: &str) -> Result<()> {
@@ -322,7 +359,7 @@ impl Control {
     fn keep_alive(&mut self) -> bool {
         let password = self.password.clone();
         let (method, uri) =
-            if self.version == Version::Two { ("POST", Some("/feedback")) } else { ("OPTIONS", Some("*")) };
+            if self.version != Version::One { ("POST", Some("/feedback")) } else { ("OPTIONS", Some("*")) };
         match self.rtsp.request(method, uri, &[], None, password.as_deref()) {
             Ok(_) => true,
             Err(e) => {
@@ -345,6 +382,8 @@ struct Background {
     timing_stop: Arc<AtomicBool>,
     timing_thread: Option<JoinHandle<()>>,
     events: Option<EventChannel>,
+    /// Keeps the speaker told the time, if it follows the PTP clock.
+    following: Option<ptp::Following>,
 }
 
 impl Drop for Background {
@@ -381,7 +420,7 @@ fn begin(device: &AirPlayDevice) -> Result<(Rtsp, Sockets)> {
 fn start_timing(sockets: &Sockets) -> Result<(Background, Arc<Mutex<Instant>>)> {
     let socket = sockets.timing.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
     let (timing_stop, heard, thread) = Streamer::answer_timing(socket);
-    Ok((Background { timing_stop, timing_thread: Some(thread), events: None }, heard))
+    Ok((Background { timing_stop, timing_thread: Some(thread), events: None, following: None }, heard))
 }
 
 fn setup_one(device: &AirPlayDevice, password: Option<&str>) -> Result<Setup> {
@@ -525,7 +564,7 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             }
             received.drain(..end + 4 + length);
             let cseq = header_value(&head, "cseq").unwrap_or_default();
-            debug!("speaker event: {}", head.lines().next().unwrap_or_default());
+            debug!("speaker event: {} ({length} bytes)", head.lines().next().unwrap_or_default());
             let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
             if stream.write_all(&cipher.encrypt(reply.as_bytes())).is_err() {
                 return;
@@ -534,7 +573,24 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
     }
 }
 
-fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
+/// How a sender describes its clock to a receiver.
+fn timing_peer(clock: &ptp::Clock, local: IpAddr) -> plist::Dictionary {
+    let mut peer = plist::Dictionary::new();
+    peer.insert("ID".into(), uuid().into());
+    peer.insert("DeviceType".into(), 0u64.into());
+    // Property lists only have signed numbers this large.
+    peer.insert("ClockID".into(), clock.id.cast_signed().into());
+    peer.insert("SupportsClockPortMatchingOverride".into(), false.into());
+    peer.insert("Addresses".into(), plist::Value::Array(vec![local.to_string().into()]));
+    peer
+}
+
+fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
+    // First, as there's no point in connecting if another program has the clock's ports.
+    let clock = with_ptp
+        .then(ptp::Clock::get)
+        .transpose()
+        .map_err(|e| Error::Failed(format!("couldn't start the clock the speaker needs: {e}")))?;
     let (mut rtsp, sockets) = begin(device)?;
     let pairing_headers = [("X-Apple-HKP", "4".to_owned()), ("Connection", "keep-alive".to_owned())];
     // Older receivers don't know this, and that's fine.
@@ -562,10 +618,20 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
 
     let (mut background, heard) = start_timing(&sockets)?;
     let mut base = plist::Dictionary::new();
-    base.insert("deviceID".into(), rtsp.dacp_id.clone().into());
     base.insert("sessionUUID".into(), uuid().into());
-    base.insert("timingPort".into(), u64::from(sockets.timing_port()).into());
-    base.insert("timingProtocol".into(), "NTP".into());
+    if let Some(clock) = &clock {
+        let peer = timing_peer(clock, rtsp.local);
+        base.insert("deviceID".into(), clock.mac.clone().into());
+        base.insert("macAddress".into(), clock.mac.clone().into());
+        base.insert("timingProtocol".into(), "PTP".into());
+        base.insert("timingPeerInfo".into(), peer.clone().into());
+        base.insert("timingPeerList".into(), plist::Value::Array(vec![peer.into()]));
+        base.insert("groupUUID".into(), uuid().into());
+    } else {
+        base.insert("deviceID".into(), rtsp.dacp_id.clone().into());
+        base.insert("timingPort".into(), u64::from(sockets.timing_port()).into());
+        base.insert("timingProtocol".into(), "NTP".into());
+    }
     base.insert("isMultiSelectAirPlay".into(), true.into());
     base.insert("groupContainsGroupLeader".into(), false.into());
     base.insert("name".into(), "AirTandem".into());
@@ -577,6 +643,16 @@ fn setup_two(device: &AirPlayDevice) -> Result<Setup> {
     let reply = plist_reply(&response)?;
     let event_port = integer(&reply, "eventPort").ok_or("the speaker didn't give an event port")?;
     background.events = Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared)?);
+    if let Some(clock) = &clock {
+        background.following = Some(clock.follow(device.address.into()));
+        // With PTP the session starts before the stream is set up, then the speaker is told who
+        // else is using the clock.
+        check(&rtsp.request("RECORD", None, &[], None, None)?, "playback")?;
+        let peers = [device.address.to_string(), rtsp.local.to_string()];
+        let body = plist_body(&plist::Value::Array(peers.into_iter().map(Into::into).collect()))?;
+        let response = rtsp.request("SETPEERS", None, &[], Some(("/peer-list-changed", &body)), None)?;
+        check(&response, "the clock")?;
+    }
 
     let audio_key = derive_key(&shared, "Events-Salt", "Events-Write-Encryption-Key");
     let mut stream = plist::Dictionary::new();
@@ -636,7 +712,8 @@ fn set_up_together(devices: &[&AirPlayDevice], version: Version, password: Optio
             .map(|device| {
                 let thread = scope.spawn(move || match version {
                     Version::One => setup_one(device, password),
-                    Version::Two => setup_two(device),
+                    Version::Two => setup_two(device, false),
+                    Version::TwoPtp => setup_two(device, true),
                 });
                 (*device, thread)
             })
@@ -735,8 +812,12 @@ impl Session {
             let mut headers: Vec<(&str, String)> = rtsp.session.iter().map(|s| ("Session", s.clone())).collect();
             headers.push(("Range", "npt=0-".to_owned()));
             headers.push(("RTP-Info", format!("seq={};rtptime={}", start.sequence, start.rtp_time)));
-            let response = rtsp.request("RECORD", None, &headers, None, password)?;
-            check(&response, "playback")?;
+            let ptp_clock = background.following.as_ref().map(|f| f.clock.id);
+            // With PTP, it's already been told to.
+            if ptp_clock.is_none() {
+                let response = rtsp.request("RECORD", None, &headers, None, password)?;
+                check(&response, "playback")?;
+            }
             match rtsp.request("FLUSH", None, &headers, None, password) {
                 Ok(response) if !(200..300).contains(&response.status) => {
                     debug!("the speaker answered FLUSH with {}", response.status);
@@ -745,7 +826,7 @@ impl Session {
                 Err(e) => debug!("FLUSH failed: {e}"),
             }
             let control = sockets.control.try_clone().map_err(|e| Error::Failed(e.to_string()))?;
-            receivers.push(Receiver { clock, control, ports, cipher, heard });
+            receivers.push(Receiver { clock, control, ports, cipher, ptp_clock, heard });
             controls.push(Control { rtsp, version, password: password.map(str::to_owned) });
             kept.push((background, sockets));
         }
@@ -764,7 +845,7 @@ impl Session {
                 debug!("the speaker didn't take the track details: {e}");
             }
         }
-        info!("streaming over AirPlay {}", version.number());
+        info!(ptp = version == Version::TwoPtp, "streaming over AirPlay {}", version.number());
 
         let commands = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -774,7 +855,9 @@ impl Session {
             thread::Builder::new()
                 .name("airplay-session".into())
                 .spawn(move || {
-                    session_loop(controls, streamer, &commands, &stop, &alive);
+                    let following: Vec<_> =
+                        kept.iter().filter_map(|(b, _): &(Background, Sockets)| b.following.as_ref()).collect();
+                    session_loop(controls, streamer, &following, &commands, &stop, &alive);
                     // Timing answers and events stop only once the session has been torn down.
                     drop(kept);
                 })
@@ -817,12 +900,13 @@ impl Drop for Session {
 fn session_loop(
     mut controls: Vec<Control>,
     streamer: Streamer,
+    following: &[&ptp::Following],
     commands: &Mutex<Vec<Command>>,
     stop: &AtomicBool,
     alive: &AtomicBool,
 ) {
-    let is_two = controls.first().is_some_and(|control| control.version == Version::Two);
-    let interval = if is_two { Duration::from_secs(2) } else { Duration::from_secs(5) };
+    let is_one = controls.first().is_some_and(|control| control.version == Version::One);
+    let interval = if is_one { Duration::from_secs(5) } else { Duration::from_secs(2) };
     let mut last_feedback = Instant::now();
     // How many times in a row each receiver hasn't answered.
     let mut unanswered = vec![0; controls.len()];
@@ -861,14 +945,17 @@ fn session_loop(
             }
         }
         // Receivers ask the time every few seconds while they play. One that's stopped asking
-        // for 10 seconds has gone, or been taken over.
-        if streamer.last_heard().elapsed() > Duration::from_secs(10) {
+        // for 10 seconds has gone, or been taken over. One following the PTP clock doesn't ask here.
+        if following.is_empty() && streamer.last_heard().elapsed() > Duration::from_secs(10) {
             warn!("the speaker stopped asking the time, so it's gone or been taken over");
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
     debug!("{} packets sent", streamer.packets_sent());
+    for following in following {
+        debug!("the speaker checked its clock {} times", following.times_asked());
+    }
     for control in &mut controls {
         control.teardown();
     }
@@ -891,6 +978,7 @@ mod tests {
         assert_eq!(volume_db(0), -144.0);
         assert_eq!(volume_db(100), 0.0);
         assert_eq!(volume_db(50), -15.0);
+        assert!((0..=100).all(|volume| volume_from_db(volume_db(volume)) == volume));
     }
 
     #[test]
@@ -940,6 +1028,7 @@ mod tests {
             airplay2: true,
             owner_only: false,
             partner: None,
+            sonos: false,
         };
         let record = |id: &str, tsid: &str, gpn: &str| airtandem_mdns::Found {
             instance: "HomePod".into(),
@@ -984,10 +1073,16 @@ mod tests {
             airplay2: true,
             owner_only: false,
             partner: None,
+            sonos: false,
         };
         assert_eq!(device.versions(), vec![Version::Two, Version::One]);
-        let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };
-        assert_eq!(sonos.versions(), vec![Version::One]);
+        let denon = AirPlayDevice { model: "CEOL".into(), ..device };
+        assert_eq!(denon.versions(), vec![Version::One]);
+        // Every Sonos follows the same clock, so they stay in step.
+        let sonos = AirPlayDevice { model: "One".into(), sonos: true, ..denon };
+        assert_eq!(sonos.versions(), vec![Version::TwoPtp, Version::One]);
+        let era = AirPlayDevice { model: "Era 100".into(), ..sonos };
+        assert_eq!(era.versions(), vec![Version::TwoPtp]);
     }
 
     /// Answers one connection after another, accepting AirPlay 1 as far as its stream and refusing
@@ -1039,6 +1134,7 @@ mod tests {
             airplay2: true,
             owner_only: false,
             partner: None,
+            sonos: false,
         };
         let mini = "AudioAccessory5,1";
         assert_eq!(shared_versions(&[&device(1, mini, true)]), [Version::Two, Version::One]);
