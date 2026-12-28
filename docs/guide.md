@@ -81,7 +81,7 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 
 ## Kinds of speaker
 
-- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on.
+- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on. Sonos speakers need UDP ports 319 and 320 on this computer, so allow AirTandem through your firewall. Another program using those ports can stop them connecting.
 - **Google Cast**: Chromecasts, Google Nest speakers and speakers with Chromecast built in.
 - **UPnP**: UPnP and DLNA players that don't offer AirPlay.
 - **This computer**: sound devices on this computer, including Bluetooth headphones and speakers that Windows has connected.

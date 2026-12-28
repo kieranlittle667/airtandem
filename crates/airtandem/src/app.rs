@@ -506,7 +506,7 @@ impl App {
                     let state = self.state.borrow();
                     let speaker = &state.speakers[index];
                     let current = speaker.shown_volume(&state.settings.speaker(&speaker.id));
-                    let asks = matches!(&speaker.kind, Kind::AirPlay { device, .. } if device.asks_for_volume);
+                    let asks = matches!(&speaker.kind, Kind::AirPlay { device, .. } if device.sonos);
                     (speaker.id.clone(), current, asks)
                 };
                 if let RemoteCommand::Volume(volume) = command

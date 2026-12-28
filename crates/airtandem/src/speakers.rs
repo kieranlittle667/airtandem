@@ -473,7 +473,7 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
-            asks_for_volume: false,
+            sonos: false,
         };
         let mut speaker = Speaker::new(Kind::AirPlay { device: Box::new(device), fallback: None });
         let mut saved = SpeakerSettings::default();

@@ -44,9 +44,9 @@ pub struct AirPlayDevice {
     /// Whether it only lets in devices signed in to its owner's account, as a Mac does when
     /// AirPlay is allowed for the current user only. Nothing else can pair with it.
     pub owner_only: bool,
-    /// Whether a volume changed on it is only a request, which does nothing until it's sent back.
-    /// Sonos speakers do this. Others have already changed, and sending it back can change it again.
-    pub asks_for_volume: bool,
+    /// Whether Sonos made it. A volume changed on a Sonos is only a request, which does nothing
+    /// until it's sent back. Others have already changed, and sending it back can change it again.
+    pub sonos: bool,
 }
 
 impl AirPlayDevice {
@@ -61,8 +61,7 @@ impl AirPlayDevice {
     }
 
     /// Whether it's one of the newer Sonos speakers. They accept AirPlay 1, and AirPlay 2 without
-    /// PTP, but have played neither since Sonos updated them. They say the same about themselves as
-    /// the Sonos speakers that still do.
+    /// PTP, but have played neither since Sonos updated them.
     fn needs_ptp(&self) -> bool {
         ["Era ", "Move 2", "Roam 2", "Arc Ultra"].iter().any(|prefix| self.model.starts_with(prefix))
     }
@@ -78,6 +77,10 @@ impl AirPlayDevice {
         }
         if self.needs_ptp() {
             return vec![Version::TwoPtp];
+        }
+        // Older ones play either, but only stay in step with the newer ones if they use the same.
+        if self.sonos && self.airplay2 {
+            return vec![Version::TwoPtp, Version::One];
         }
         match (self.plain_audio, self.airplay2) {
             (true, true) if self.is_apple() => vec![Version::Two, Version::One],
@@ -157,7 +160,7 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
                 plain_audio: encryption.split(',').any(|e| e.trim() == "0"),
                 airplay2: feature_bits & ((1 << 38) | (1 << 48)) != 0,
                 owner_only: false,
-                asks_for_volume: false,
+                sonos: false,
             }
         })
         .collect();
@@ -166,7 +169,7 @@ pub fn discover(wait: Duration) -> Vec<AirPlayDevice> {
     let sonos = sonos_ids(&records);
     for device in &mut devices {
         device.owner_only = owner_only.contains(&plain_id(&device.id));
-        device.asks_for_volume = sonos.contains(&plain_id(&device.id));
+        device.sonos = sonos.contains(&plain_id(&device.id));
     }
     devices.sort_by_key(|d| d.name.to_lowercase());
     devices
@@ -522,7 +525,7 @@ fn answer_events(mut stream: TcpStream, mut cipher: HapCipher, stop: &AtomicBool
             }
             received.drain(..end + 4 + length);
             let cseq = header_value(&head, "cseq").unwrap_or_default();
-            debug!("speaker event: {}", head.lines().next().unwrap_or_default());
+            debug!("speaker event: {} ({length} bytes)", head.lines().next().unwrap_or_default());
             let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\nAudio-Latency: 0\r\n\r\n");
             if stream.write_all(&cipher.encrypt(reply.as_bytes())).is_err() {
                 return;
@@ -920,11 +923,14 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
-            asks_for_volume: false,
+            sonos: false,
         };
         assert_eq!(device.versions(), vec![Version::Two, Version::One]);
-        let sonos = AirPlayDevice { model: "Sonos One".into(), ..device };
-        assert_eq!(sonos.versions(), vec![Version::One]);
+        let denon = AirPlayDevice { model: "CEOL".into(), ..device };
+        assert_eq!(denon.versions(), vec![Version::One]);
+        // Every Sonos follows the same clock, so they stay in step.
+        let sonos = AirPlayDevice { model: "One".into(), sonos: true, ..denon };
+        assert_eq!(sonos.versions(), vec![Version::TwoPtp, Version::One]);
         let era = AirPlayDevice { model: "Era 100".into(), ..sonos };
         assert_eq!(era.versions(), vec![Version::TwoPtp]);
     }
