@@ -11,4 +11,4 @@ pub mod windows;
 
 pub use effects::Adjustments;
 pub use format::WavStream;
-pub use hub::{Hub, Tap, TapCloser};
+pub use hub::{Delay, Hub, Tap, TapCloser};

@@ -110,9 +110,6 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
-    /// The speaker last told that a new delay waits until it's turned on again, so it's only
-    /// said once while its delay is changed.
-    delay_note_for: Option<String>,
     /// Takes play, pause and volume requests from AirPlay speakers.
     remote: Option<Remote>,
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
@@ -266,7 +263,6 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
-                delay_note_for: None,
                 remote: None,
                 remotes: Arc::default(),
                 muted: HashMap::new(),
@@ -1169,14 +1165,16 @@ impl App {
         if !self.ensure_capture() {
             return;
         }
-        let (id, name, kind, saved) = {
+        let (id, name, kind, saved, delay) = {
             let state = self.state.borrow();
             let speaker = &state.speakers[index];
-            (speaker.id.clone(), speaker.name.clone(), speaker.kind.clone(), state.settings.speaker(&speaker.id))
+            let saved = state.settings.speaker(&speaker.id);
+            speaker.delay.set(saved.delay_ms);
+            (speaker.id.clone(), speaker.name.clone(), speaker.kind.clone(), saved, speaker.delay.clone())
         };
         let hub = Arc::clone(&self.state.borrow().hub);
         match kind {
-            Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, saved.delay_ms) {
+            Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, delay) {
                 Ok(link) => {
                     self.state.borrow_mut().speakers[index].state = Power::On(link);
                     self.refresh_row(index);
@@ -1208,7 +1206,7 @@ impl App {
                     let artwork = matches!(kind, Kind::AirPlay { .. });
                     let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
                     let track = if known_enough { known } else { source.read(true) };
-                    let result = speakers::connect(kind, hub, saved, password, &track);
+                    let result = speakers::connect(kind, hub, delay, saved.airplay_volume, password, &track);
                     post_to_ui(move || with_app(|app| app.connected(&id, attempt, result, &track)));
                 });
                 if started.is_err() {
@@ -1401,25 +1399,13 @@ impl App {
     fn delay_changed(&self) {
         let Some(index) = self.selected() else { return };
         let delay = u32::try_from(self.delay.value().max(0)).unwrap_or(0);
-        let (on, told) = {
+        {
             let mut state = self.state.borrow_mut();
             let id = state.speakers[index].id.clone();
             state.settings.speaker_mut(&id).delay_ms = delay;
-            let on = state.speakers[index].is_on();
-            let told = state.delay_note_for.as_deref() == Some(id.as_str());
-            if on {
-                state.delay_note_for = Some(id);
-            }
-            (on, told)
-        };
-        self.save_settings();
-        let note = "The new delay applies the next time this speaker is turned on.";
-        if on && !told {
-            // Said once, so it doesn't talk over the value at every step.
-            self.say(note);
-        } else if on {
-            self.frame.set_status_text(note, 0);
+            state.speakers[index].delay.set(delay);
         }
+        self.save_settings();
     }
 
     fn tick(&self) {

@@ -10,7 +10,7 @@ use std::{
 
 use airtandem_airplay::AirPlayDevice;
 use airtandem_audio::{
-    Hub, TapCloser, WavStream,
+    Delay, Hub, TapCloser, WavStream,
     windows::{Device, Gain, LocalOutput, NowPlaying},
 };
 use airtandem_cast::CastDevice;
@@ -80,6 +80,8 @@ pub struct Speaker {
     pub sending_volume: bool,
     /// When its volume was last set here.
     pub volume_set: Option<Instant>,
+    /// How far it's held back, which can change while it plays.
+    pub delay: Delay,
 }
 
 impl Speaker {
@@ -99,6 +101,7 @@ impl Speaker {
             pending_volume: None,
             sending_volume: false,
             volume_set: None,
+            delay: Delay::default(),
         }
     }
 
@@ -231,12 +234,12 @@ struct Served {
 }
 
 impl Served {
-    fn start(player: IpAddr, hub: Arc<Hub>, delay_ms: u32) -> Result<Self, String> {
+    fn start(player: IpAddr, hub: Arc<Hub>, delay: Delay) -> Result<Self, String> {
         let relay = Relay::start(player).map_err(|e| format!("couldn't start serving audio: {e}"))?;
         let closers = Arc::new(Mutex::new(Some(Vec::new())));
         let opened = Arc::clone(&closers);
         let open: Open = Arc::new(move || {
-            let tap = hub.tap(delay_ms);
+            let tap = hub.tap_with(delay.clone());
             match opened.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
                 Some(closers) => closers.push(tap.closer()),
                 // A request that arrived just as the speaker was turned off.
@@ -337,10 +340,10 @@ fn airplay_metadata(track: &NowPlaying) -> airtandem_airplay::Metadata {
 fn connect_upnp(
     renderer: Renderer,
     hub: Arc<Hub>,
-    delay_ms: u32,
+    delay: Delay,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
-    let served = Served::start(renderer.address, hub, delay_ms)?;
+    let served = Served::start(renderer.address, hub, delay)?;
     let link = NetworkLink { renderer, served };
     let metadata = Metadata {
         title: or_default(&track.title),
@@ -370,10 +373,10 @@ fn connect_upnp(
 fn connect_cast(
     device: &CastDevice,
     hub: Arc<Hub>,
-    delay_ms: u32,
+    delay: Delay,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), String> {
-    let served = Served::start(IpAddr::V4(device.address), hub, delay_ms)?;
+    let served = Served::start(IpAddr::V4(device.address), hub, delay)?;
     let metadata = airtandem_cast::Metadata {
         title: or_default(&track.title),
         artist: track.artist.clone(),
@@ -403,19 +406,19 @@ pub enum ConnectError {
 pub fn connect(
     kind: Kind,
     hub: Arc<Hub>,
-    saved: SpeakerSettings,
+    delay: Delay,
+    airplay_volume: Option<u8>,
     password: Option<String>,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), ConnectError> {
     match kind {
-        Kind::Upnp(renderer) => connect_upnp(*renderer, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
-        Kind::Cast(device) => connect_cast(&device, hub, saved.delay_ms, track).map_err(ConnectError::Failed),
+        Kind::Upnp(renderer) => connect_upnp(*renderer, hub, delay, track).map_err(ConnectError::Failed),
+        Kind::Cast(device) => connect_cast(&device, hub, delay, track).map_err(ConnectError::Failed),
         Kind::AirPlay { device, fallback } => {
-            let tap = hub.tap(saved.delay_ms);
+            let tap = hub.tap_with(delay.clone());
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, saved.airplay_volume, &metadata, password.as_deref())
-            {
+            match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
                 Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
@@ -429,7 +432,7 @@ pub fn connect(
                     let failed = |reason: String| refused.unwrap_or(ConnectError::Failed(reason));
                     let Some(renderer) = fallback else { return Err(failed(error.to_string())) };
                     tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
-                    connect_upnp(*renderer, hub, saved.delay_ms, track)
+                    connect_upnp(*renderer, hub, delay, track)
                         .map_err(|upnp| failed(format!("{error}, and over UPnP {upnp}")))
                 }
             }
@@ -439,9 +442,9 @@ pub fn connect(
 }
 
 /// Starts a sound device on this computer playing the hub.
-pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay_ms: u32) -> Result<Link, String> {
+pub fn connect_local(device: &Device, hub: &Hub, volume: u8, delay: Delay) -> Result<Link, String> {
     let gain = Gain::new(f32::from(volume) / 100.0);
-    let output = LocalOutput::start(Some(device.id.clone()), hub.tap(delay_ms), gain.clone(), delay_ms)?;
+    let output = LocalOutput::start(Some(device.id.clone()), hub.tap_with(delay), gain.clone())?;
     Ok(Link::Local { output, gain })
 }
 

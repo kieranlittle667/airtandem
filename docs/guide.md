@@ -137,9 +137,10 @@ Sonos speakers can play slightly later than other AirPlay speakers and receivers
 
 1. Select the speaker that plays first, which is usually one on this computer.
 2. Move to Delay in milliseconds and enter a value from 0 to 5000. For example, if the PC plays half a second before the kitchen speaker, set the PC delay to 500.
-3. Turn the speaker off and on again. A new delay only applies the next time a speaker is turned on.
+3. Press Tab to leave the box. If the speaker is on, the new delay applies while it's playing. You'll hear a short gap or skip once the audio already sent to the speaker has played: about two seconds later for AirPlay, and longer for UPnP and Google Cast.
+4. Listen again, and adjust the delay until the speakers are in step.
 
-AirTandem remembers each speaker's delay. Set it to 0 and reconnect to remove the extra delay. Timing can vary between devices, so exact synchronisation isn't guaranteed.
+AirTandem remembers each speaker's delay. Set it to 0 to remove the extra delay. Timing can vary between devices, so exact synchronisation isn't guaranteed.
 
 ## Equaliser and balance
 
