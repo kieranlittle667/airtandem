@@ -1163,7 +1163,8 @@ impl App {
     fn row(&self, index: usize) -> Option<String> {
         let state = self.state.borrow();
         let speaker = state.speakers.get(index)?;
-        Some(speaker.row(&state.settings.speaker(&speaker.id)))
+        let has_password = state.settings.passwords.contains_key(&speaker.id);
+        Some(speaker.row(&state.settings.speaker(&speaker.id), has_password))
     }
 
     fn refresh_rows(&self) {

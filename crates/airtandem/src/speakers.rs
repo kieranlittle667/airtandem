@@ -172,19 +172,38 @@ impl Speaker {
         self.volume = (!same).then_some(volume);
     }
 
-    /// The row the speaker list shows.
-    pub fn row(&self, saved: &SpeakerSettings) -> String {
+    /// The row the speaker list shows. `has_password` is whether a password is saved for it.
+    pub fn row(&self, saved: &SpeakerSettings, has_password: bool) -> String {
         let place = match (&self.kind, &self.state) {
             // Say so when AirPlay didn't work and UPnP did instead.
             (Kind::AirPlay { .. }, State::On(Link::Upnp(_))) => "UPnP",
             (kind, _) => kind.describe(),
         };
         match (&self.state, self.shown_volume(saved)) {
-            (State::Off, _) => format!("{}, {place}, off", self.name),
+            (State::Off, _) => {
+                let limit = match &self.kind {
+                    Kind::AirPlay { device, .. } => limit(device.owner_only, device.needs_password, has_password),
+                    _ => "",
+                };
+                format!("{}, {place}, off{limit}", self.name)
+            }
             (State::Connecting(_), _) => format!("{}, {place}, connecting", self.name),
             (State::On(_), Some(volume)) => format!("{}, {place}, on, volume {volume}", self.name),
-            (State::On(_), None) => format!("{}, {place}, on", self.name),
+            // It hasn't said how loud it is, and many never do, so one has to be set here.
+            (State::On(_), None) if self.uses_airplay() => format!("{}, {place}, on, volume not set", self.name),
+            (State::On(_), None) => format!("{}, {place}, on, volume unknown", self.name),
         }
+    }
+}
+
+/// What the row of an AirPlay speaker that's off says about who can play to it.
+fn limit(owner_only: bool, needs_password: bool, has_password: bool) -> &'static str {
+    match (owner_only, has_password, needs_password) {
+        // A password doesn't help with this.
+        (true, ..) => ", same Apple Account only",
+        (_, true, _) => ", password saved",
+        (_, _, true) => ", password protected",
+        _ => "",
     }
 }
 
@@ -596,6 +615,22 @@ mod tests {
         let mut reconnect = saved(&["A", "B"]);
         reconnect_as_pairs(&[homepod("A", None), homepod("B", None)], &mut reconnect);
         assert_eq!(reconnect, saved(&["A", "B"]));
+    }
+
+    #[test]
+    fn a_speaker_that_is_off_says_who_can_play_to_it() {
+        assert_eq!(limit(false, false, false), "");
+        assert_eq!(limit(false, true, false), ", password protected");
+        assert_eq!(limit(false, true, true), ", password saved");
+        // Some only ask for one when they're turned on.
+        assert_eq!(limit(false, false, true), ", password saved");
+        assert_eq!(limit(true, true, true), ", same Apple Account only");
+    }
+
+    #[test]
+    fn only_airplay_rows_mention_a_password() {
+        let speaker = Speaker::new(Kind::Local(Device { id: "id".into(), name: "Headphones".into() }));
+        assert_eq!(speaker.row(&SpeakerSettings::default(), true), "Headphones, this computer, off");
     }
 
     #[test]
