@@ -8,6 +8,8 @@ pub struct Metadata {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// Where the player can fetch the cover art.
+    pub artwork: Option<String>,
     pub content_type: String,
     pub duration_ms: Option<u64>,
 }
@@ -30,6 +32,9 @@ impl Metadata {
         if !self.album.is_empty() {
             out += &format!("<upnp:album>{}</upnp:album>", escape(&self.album));
         }
+        if let Some(artwork) = &self.artwork {
+            out += &format!("<upnp:albumArtURI>{}</upnp:albumArtURI>", escape(artwork));
+        }
         out += "<upnp:class>object.item.audioItem.musicTrack</upnp:class>";
         out += &format!(
             "<res protocolInfo=\"http-get:*:{}:*\"{duration}>{}</res></item></DIDL-Lite>",
@@ -51,6 +56,7 @@ mod tests {
             title: "Rock & <Roll>".into(),
             artist: "A \"B\"".into(),
             album: String::new(),
+            artwork: Some("http://192.168.1.2:5000/cover.jpeg?a=1&b=2".into()),
             content_type: "audio/flac".into(),
             duration_ms: Some(201_000),
         };
@@ -58,6 +64,9 @@ mod tests {
         let nodes = elements(&didl).unwrap();
         let title = nodes.iter().find(|n| n.name() == "title").unwrap();
         assert_eq!(title.text, "Rock & <Roll>");
+        let artwork = nodes.iter().find(|n| n.name() == "albumArtURI").unwrap();
+        assert_eq!(artwork.text, "http://192.168.1.2:5000/cover.jpeg?a=1&b=2");
+        assert!(!Metadata::default().didl("http://192.168.1.2:5000/abc.wav").contains("albumArtURI"));
         assert!(didl.contains("duration=\"0:03:21\""));
         assert!(!didl.contains("<upnp:album>"));
     }

@@ -33,7 +33,7 @@ pub enum Kind {
 impl Kind {
     /// Whether it may show cover art.
     pub fn shows_artwork(&self) -> bool {
-        matches!(self, Self::AirPlay { .. } | Self::Cast(_))
+        !matches!(self, Self::Local(_))
     }
 
     /// What the speaker list calls it.
@@ -367,6 +367,7 @@ fn connect_upnp(
         title: or_default(&track.title),
         artist: or_default(&track.artist),
         album: track.album.clone(),
+        artwork: link.served.publish_artwork(track),
         content_type: "audio/wav".into(),
         ..Metadata::default()
     };
