@@ -247,6 +247,7 @@ impl Served {
         let extension = kind.strip_prefix("image/").unwrap_or_default().to_owned();
         let picture: Arc<[u8]> = picture.into();
         let open: Open = Arc::new(move || {
+            tracing::debug!(bytes = picture.len(), "sending the cover art");
             let length = Some(picture.len() as u64);
             Ok(Body { reader: Box::new(std::io::Cursor::new(Arc::clone(&picture))), length })
         });
