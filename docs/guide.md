@@ -81,7 +81,7 @@ Press F5 to search for speakers again, for example after turning a speaker on at
 
 ## Kinds of speaker
 
-- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on.
+- **AirPlay**: AirPlay speakers, including Sonos and many other makes, Apple TVs and Macs. Many speakers offer both AirPlay and UPnP. AirTandem lists these once, as AirPlay, and uses UPnP if AirPlay doesn't work. The row then says UPnP while the speaker is on. Sonos speakers need UDP ports 319 and 320 on this computer, so allow AirTandem through your firewall. Another program using those ports can stop them connecting.
 - **Google Cast**: Chromecasts, Google Nest speakers and speakers with Chromecast built in.
 - **UPnP**: UPnP and DLNA players that don't offer AirPlay.
 - **This computer**: sound devices on this computer, including Bluetooth headphones and speakers that Windows has connected.
@@ -132,6 +132,8 @@ The Volume slider sets the selected speaker's volume, from 0 to 100. Use the arr
 ## Lining up speakers with a delay
 
 Network speakers buffer audio before they play, and different makes buffer different amounts. AirPlay typically adds a couple of seconds. UPnP and Google Cast speakers can lag several seconds, and speakers on this computer play almost straight away. To get them in step, delay the faster speakers.
+
+Sonos speakers can play slightly later than other AirPlay speakers and receivers. In testing, a delay of 300 milliseconds on a Denon CEOL and a Yamaha R-N803D kept them in step with a pair of Sonos Era 100s. That's a good starting point, but your setup may be different.
 
 1. Select the speaker that plays first, which is usually one on this computer.
 2. Move to Delay in milliseconds and enter a value from 0 to 5000. For example, if the PC plays half a second before the kitchen speaker, set the PC delay to 500.

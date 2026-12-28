@@ -35,13 +35,18 @@ static TIMING_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// Seconds between 1900, where NTP counts from, and 1970.
 const NTP_EPOCH_OFFSET: u64 = 0x83AA_7E80;
 
-/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below. The system
-/// clock is only read once, so correcting it doesn't put the speakers and the audio out of step.
-pub fn ntp_now() -> u64 {
+/// The time since 1970. The system clock is only read once, so correcting it doesn't put the
+/// speakers and the audio out of step.
+pub fn unix_now() -> Duration {
     static FIRST: OnceLock<(Instant, Duration)> = OnceLock::new();
     let (read, time) =
         FIRST.get_or_init(|| (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()));
-    let now = *time + read.elapsed();
+    *time + read.elapsed()
+}
+
+/// Now, as a 64-bit NTP time: seconds since 1900 above, fractions of a second below.
+pub fn ntp_now() -> u64 {
+    let now = unix_now();
     let fraction = (u64::from(now.subsec_micros()) << 32) / 1_000_000;
     ((now.as_secs() + NTP_EPOCH_OFFSET) << 32) | fraction
 }
@@ -54,6 +59,12 @@ pub fn ntp_to_frames(ntp: u64) -> u64 {
 /// A count of frames as an NTP time.
 pub fn frames_to_ntp(frames: u64) -> u64 {
     (((u128::from(frames) << 16) / u128::from(SAMPLE_RATE)) << 16) as u64
+}
+
+/// A count of frames as nanoseconds since 1970, which is how the PTP clock counts.
+fn frames_to_unix_nanos(frames: u64) -> u64 {
+    let nanos = u128::from(frames) * 1_000_000_000 / u128::from(SAMPLE_RATE);
+    nanos.saturating_sub(u128::from(NTP_EPOCH_OFFSET) * 1_000_000_000) as u64
 }
 
 /// Encrypts AirPlay 2 audio: ChaCha20-Poly1305 over the payload, with the RTP timestamp and SSRC
@@ -142,6 +153,8 @@ struct Shared {
     start: u64,
     sequence: AtomicU16,
     ssrc: u32,
+    /// The PTP clock the receiver follows, if it does.
+    ptp_clock: Option<u64>,
     backlog: Mutex<HashMap<u16, Vec<u8>>>,
     /// When the receiver last sent anything, such as asking the time, which it does while it plays.
     last_heard: Arc<Mutex<Instant>>,
@@ -244,6 +257,7 @@ impl Streamer {
         control: UdpSocket,
         ports: &Ports,
         cipher: Option<AudioCipher>,
+        ptp_clock: Option<u64>,
         heard: Arc<Mutex<Instant>>,
     ) -> std::io::Result<Self> {
         let audio = UdpSocket::bind((control.local_addr()?.ip(), 0))?;
@@ -255,6 +269,7 @@ impl Streamer {
             start,
             sequence: AtomicU16::new(clock.sequence),
             ssrc: clock.ssrc,
+            ptp_clock,
             backlog: Mutex::new(HashMap::new()),
             last_heard: heard,
             packets_sent: AtomicU32::new(0),
@@ -400,9 +415,27 @@ fn send_audio(shared: &Shared, mut tap: Tap, socket: &UdpSocket, mut cipher: Opt
     }
 }
 
-fn sync_packet(shared: &Shared, first: bool) -> [u8; 20] {
+/// The packet for receivers that follow the PTP clock: the frame due now, the time by that clock,
+/// how far ahead audio is sent, and which clock it is.
+fn ptp_sync_packet(head: u64, rtp_time: u32, clock: u64, first: bool) -> [u8; 28] {
+    let mut packet = [0u8; 28];
+    packet[0] = if first { 0x90 } else { 0x80 };
+    packet[1] = 0xd7;
+    packet[2..4].copy_from_slice(&6u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&rtp_time.wrapping_sub(LATENCY).to_be_bytes());
+    packet[8..16].copy_from_slice(&frames_to_unix_nanos(head).to_be_bytes());
+    // Receivers add a quarter of a second of their own, as they do to the other kind.
+    packet[16..20].copy_from_slice(&rtp_time.wrapping_sub(SAMPLE_RATE / 4).to_be_bytes());
+    packet[20..28].copy_from_slice(&clock.to_be_bytes());
+    packet
+}
+
+fn sync_packet(shared: &Shared, first: bool) -> Vec<u8> {
     let head = *shared.head.lock().unwrap_or_else(PoisonError::into_inner);
     let rtp_time = (head.wrapping_sub(shared.start).wrapping_add(u64::from(LATENCY))) as u32;
+    if let Some(clock) = shared.ptp_clock {
+        return ptp_sync_packet(head, rtp_time, clock, first).to_vec();
+    }
     let mut packet = [0u8; 20];
     packet[0] = if first { 0x90 } else { 0x80 };
     packet[1] = 0xd4;
@@ -410,7 +443,7 @@ fn sync_packet(shared: &Shared, first: bool) -> [u8; 20] {
     packet[4..8].copy_from_slice(&rtp_time.wrapping_sub(LATENCY).to_be_bytes());
     packet[8..16].copy_from_slice(&frames_to_ntp(head).to_be_bytes());
     packet[16..20].copy_from_slice(&rtp_time.to_be_bytes());
-    packet
+    packet.to_vec()
 }
 
 fn control_loop(shared: &Shared, socket: &UdpSocket, to: SocketAddr) {
@@ -459,6 +492,20 @@ mod tests {
             assert!(trim_backlog(&mut tap));
             assert_eq!(tap.queued_ms(), u64::from(delay) + 150);
         }
+    }
+
+    #[test]
+    fn a_ptp_sync_ties_the_frame_due_now_to_the_clock() {
+        // Both kinds of sync packet must give the same moment, so speakers of each kind stay together.
+        let now = unix_now();
+        let head = ntp_to_frames(ntp_now());
+        let nanos = u128::from(frames_to_unix_nanos(head));
+        assert!(nanos.abs_diff(now.as_nanos()) < 5_000_000);
+        let packet = ptp_sync_packet(head, 100_000, 0x0211_2233_4455_0008, true);
+        assert_eq!(packet[..4], [0x90, 0xd7, 0, 6]);
+        assert_eq!(packet[4..8], (100_000 - LATENCY).to_be_bytes());
+        assert_eq!(packet[16..20], (100_000 - 11_025u32).to_be_bytes());
+        assert_eq!(packet[20..], 0x0211_2233_4455_0008u64.to_be_bytes());
     }
 
     #[test]
