@@ -62,7 +62,7 @@ The status bar shows the last message. AirTandem also sends status announcements
 Press **Ctrl+L** and use the arrow keys to choose a source. The selection takes effect immediately on every connected speaker.
 
 - **All system audio** sends everything playing on the computer except AirTandem's own output. This can include speech, calls and alerts.
-- **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name.
+- **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name. An app built around a web page goes by its own name, rather than that of the web component its sound comes from.
 - **Input** followed by a device name selects a microphone or line input.
 
 AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**.

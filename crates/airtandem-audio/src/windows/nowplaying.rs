@@ -19,7 +19,7 @@ use windows::{
     core::BOOL,
 };
 
-use super::{Com, sessions::process_name};
+use super::{Com, processes::process_name};
 
 /// The most cover art we pass on. Bigger images are left out.
 const MAX_ARTWORK: u32 = 2 * 1024 * 1024;

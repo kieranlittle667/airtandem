@@ -3,6 +3,8 @@
 mod capture;
 mod devices;
 mod nowplaying;
+mod parts;
+mod processes;
 mod render;
 mod sessions;
 mod silence;

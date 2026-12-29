@@ -19,21 +19,17 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
+    Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     Media::Audio::{AudioSessionStateExpired, IAudioSessionControl2, ISimpleAudioVolume},
-    System::{
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-        },
-        Threading::{
-            CreateMutexW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, ReleaseMutex,
-            WaitForSingleObject,
-        },
-    },
+    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
 };
 use windows_core::{Interface, w};
 
-use super::{Com, describe, devices, sessions};
+use super::{
+    Com, describe, devices,
+    processes::{app, descends, parents, started},
+    sessions,
+};
 
 /// What the app's own volume is multiplied by: 100 decibels down, below what 16-bit sound can hold.
 const QUIET: f32 = 1e-5;
@@ -131,52 +127,6 @@ fn same(a: f32, b: f32) -> bool {
     (a - b).abs() <= b * 0.01
 }
 
-/// Whether `pid` is `root` or was started by it, however indirectly. `started` gives when a
-/// process began: a parent that began after its child is a different process with a reused number.
-fn descends(mut pid: u32, root: u32, parents: &HashMap<u32, u32>, started: impl Fn(u32) -> Option<u64>) -> bool {
-    for _ in 0..32 {
-        if pid == root {
-            return true;
-        }
-        let Some(parent) = parents.get(&pid).copied().filter(|p| *p != 0) else { return false };
-        match (started(parent), started(pid)) {
-            (Some(before), Some(after)) if before <= after => pid = parent,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Every process's parent.
-fn parents() -> HashMap<u32, u32> {
-    let mut found = HashMap::new();
-    // SAFETY: the entry's size is set as the API asks, and the snapshot is closed.
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
-        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            found.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-            more = Process32NextW(snapshot, &mut entry).is_ok();
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    found
-}
-
-fn started(pid: u32) -> Option<u64> {
-    let (mut created, mut other) = (FILETIME::default(), [FILETIME::default(); 3]);
-    let [exited, kernel, user] = &mut other;
-    // SAFETY: the handle is checked and closed; the times outlive the call.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let read = GetProcessTimes(process, &mut created, exited, kernel, user);
-        let _ = CloseHandle(process);
-        read.ok()?;
-    }
-    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
-}
-
 /// One of the app's sound sessions, turned down.
 struct Held {
     control: IAudioSessionControl2,
@@ -243,8 +193,7 @@ impl Target {
     fn belongs(&mut self, pid: u32) -> bool {
         let root = self.pid;
         *self.belongs.entry(pid).or_insert_with(|| {
-            descends(pid, root, &parents(), started)
-                && sessions::process_name(pid).is_some_and(|name| !is_screen_reader(&name))
+            descends(pid, root, &parents(), started) && app(pid).is_some_and(|(_, name)| !is_screen_reader(&name))
         })
     }
 
@@ -534,16 +483,6 @@ mod tests {
         }
         for name in ["Spotify", "chrome", "AppleMusic", "foobar2000", "Dolphin", "DolphinQt2"] {
             assert!(!is_screen_reader(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn only_processes_the_app_started_belong_to_it() {
-        // 1 started 2, which started 3. 5 says 1 started it, but began before 1 did.
-        let parents = HashMap::from([(1, 0), (2, 1), (3, 2), (4, 0), (5, 1)]);
-        let started = |pid: u32| Some(if pid == 5 { 0 } else { u64::from(pid) });
-        for (pid, ours) in [(1, true), (2, true), (3, true), (4, false), (5, false), (6, false)] {
-            assert_eq!(descends(pid, 1, &parents, started), ours, "{pid}");
         }
     }
 }
