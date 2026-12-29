@@ -8,11 +8,12 @@
 use std::{
     mem::ManuallyDrop,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use windows::Win32::{
@@ -40,6 +41,11 @@ use super::{
 };
 use crate::{format::CHANNELS, hub::Hub};
 
+/// How often to check whether Windows has switched to another output.
+const OUTPUT_CHECK: Duration = Duration::from_millis(500);
+/// How long a source gives nothing but silence before it counts as silent.
+const SILENT_AFTER: Duration = Duration::from_secs(1);
+
 /// Where the audio comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -55,6 +61,8 @@ pub enum Source {
 pub struct Capture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// When it last gave anything but silence, or started.
+    heard: Arc<Mutex<Instant>>,
     /// Lets the app be heard on this computer again once the capture has ended.
     _silenced: Option<Silenced>,
 }
@@ -170,6 +178,7 @@ fn run(
     hub: &Hub,
     quiet: Option<&Quiet>,
     stop: &AtomicBool,
+    heard: &Mutex<Instant>,
     started: &mpsc::Sender<Result<(), String>>,
 ) {
     let _com = Com::init();
@@ -184,7 +193,12 @@ fn run(
             Ok((client, capture, event))
         }
     };
-    let (client, capture, event) = match setup() {
+    // An app's capture can go silent for good when Windows switches to another output, without an
+    // error, so it's started again. An input has its own device.
+    let follows = !matches!(source, Source::Input { .. });
+    let mut output = devices::default_output().ok();
+    let mut checked = Instant::now();
+    let (mut client, mut capture, mut event) = match setup() {
         Ok(parts) => {
             let _ = started.send(Ok(()));
             parts
@@ -196,6 +210,25 @@ fn run(
     };
     let mut samples: Vec<f32> = Vec::new();
     'capturing: while !stop.load(Ordering::Acquire) {
+        if follows && checked.elapsed() >= OUTPUT_CHECK {
+            checked = Instant::now();
+            // There may be no output for a moment while one is swapped for another.
+            if let Ok(now) = devices::default_output()
+                && output.as_ref() != Some(&now)
+            {
+                match setup() {
+                    Ok(parts) => {
+                        tracing::info!("Windows switched to another output, so the capture was started again");
+                        // SAFETY: stopping a started client.
+                        let _ = unsafe { client.Stop() };
+                        (client, capture, event) = parts;
+                        output = Some(now);
+                    }
+                    // The old one may still work, and this is tried again at the next check.
+                    Err(error) => tracing::warn!(error = %describe(&error), "couldn't start the capture again"),
+                }
+            }
+        }
         // A device that has gone may never signal the event, so it's asked after a while anyway.
         // SAFETY: waiting on our own event.
         unsafe { WaitForSingleObject(event.0, 200) };
@@ -228,6 +261,9 @@ fn run(
                 }
                 capture.ReleaseBuffer(frames).is_ok()
             };
+            if samples.iter().any(|sample| *sample != 0.0) {
+                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            }
             if let Some(quiet) = quiet {
                 quiet.turn_up(&mut samples);
             }
@@ -254,12 +290,14 @@ impl Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
         let stopping = Arc::clone(&stop);
+        let heard = Arc::new(Mutex::new(Instant::now()));
+        let hearing = Arc::clone(&heard);
         let thread = thread::Builder::new()
             .name("capture".into())
-            .spawn(move || run(&source, &hub, quiet.as_deref(), &stopping, &started))
+            .spawn(move || run(&source, &hub, quiet.as_deref(), &stopping, &hearing, &started))
             .map_err(|e| e.to_string())?;
         match result.recv() {
-            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread), _silenced: silenced }),
+            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread), heard, _silenced: silenced }),
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
@@ -271,6 +309,11 @@ impl Capture {
     /// Whether it's still capturing. It ends by itself if the device is unplugged or turned off.
     pub fn is_running(&self) -> bool {
         self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Whether it has given nothing but silence for a while, as it does when the source is paused.
+    pub fn is_silent(&self) -> bool {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner).elapsed() >= SILENT_AFTER
     }
 }
 

@@ -908,8 +908,9 @@ impl App {
             result
         };
         self.show_sources(chosen);
-        // Also tries again if the last capture failed or ended.
-        if changed || self.state.borrow().capture.is_none() {
+        // Also tries again if the last capture failed or ended, or has gone silent.
+        let stuck = self.state.borrow().capture.as_ref().is_none_or(Capture::is_silent);
+        if changed || stuck {
             self.restart_capture();
         }
     }
