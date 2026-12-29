@@ -247,6 +247,12 @@ pub fn add_found(kept: &mut Vec<Speaker>, found: Vec<Speaker>) -> Vec<(String, S
     replaced
 }
 
+/// Where the speaker with this id is listed. The second HomePod of a pair is found as the pair.
+pub fn position(speakers: &[Speaker], id: &str) -> Option<usize> {
+    let itself = speakers.iter().position(|s| s.id == id);
+    itself.or_else(|| speakers.iter().position(|s| s.partner_id().as_deref() == Some(id)))
+}
+
 /// Moves the second HomePod of each pair in `reconnect`, the speakers to turn back on, to the pair.
 /// It isn't listed by itself any more, so it would otherwise wait there for good.
 pub fn reconnect_as_pairs(speakers: &[Speaker], reconnect: &mut HashSet<String>) {
@@ -604,6 +610,18 @@ mod tests {
         // Found again as it is, it isn't restarted.
         assert!(add_found(&mut kept, vec![homepod("A", Some("B"))]).is_empty());
         assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn a_speaker_is_found_again_when_the_list_changes() {
+        let listed = [homepod("C", None), homepod("A", Some("B"))];
+        assert_eq!(position(&listed, "airplay:C"), Some(0));
+        assert_eq!(position(&listed, "airplay:A"), Some(1));
+        // Joined to its pair since.
+        assert_eq!(position(&listed, "airplay:B"), Some(1));
+        assert_eq!(position(&listed, "airplay:D"), None);
+        // Listed by itself, that's the one meant.
+        assert_eq!(position(&[homepod("A", Some("B")), homepod("B", None)], "airplay:B"), Some(1));
     }
 
     #[test]
