@@ -68,6 +68,45 @@ fn pause_app(name: &str) {
     }
 }
 
+/// Something kept going until the source app has paused: the capture, so the app stays silent on this
+/// computer until then.
+struct Pausing<T> {
+    held: Arc<Mutex<Option<T>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl<T: Send + 'static> Pausing<T> {
+    /// Runs `pause` on a thread, then ends `held`. If there's no thread, `held` ends here.
+    fn start(held: T, pause: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let held = Arc::new(Mutex::new(Some(held)));
+        let (finished, done) = mpsc::channel();
+        let ending = Arc::clone(&held);
+        let started = thread::Builder::new().name("pause".into()).spawn(move || {
+            pause();
+            end(&ending);
+            let _ = finished.send(());
+        });
+        started.is_ok().then_some(Self { held, done })
+    }
+
+    /// Ends what's held now, without waiting for the app to pause. It has ended once this returns.
+    fn end(self) {
+        end(&self.held);
+    }
+
+    /// Gives the app up to `limit` to pause, then ends what's held either way.
+    fn wait(self, limit: Duration) {
+        let _ = self.done.recv_timeout(limit);
+        self.end();
+    }
+}
+
+/// Drops what's held while it's locked, so anyone else ending it waits until it has gone.
+fn end<T>(held: &Mutex<Option<T>>) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(held.take());
+}
+
 /// Where to look for what's playing.
 #[derive(Clone)]
 enum TrackSource {
@@ -113,6 +152,10 @@ pub struct State {
     pub dir: PathBuf,
     hub: Arc<Hub>,
     capture: Option<Capture>,
+    /// The last capture, while the app is being paused.
+    pausing: Option<Pausing<Capture>>,
+    /// Whether any speaker has played since they were last all off.
+    played: bool,
     /// Keeps the app being sent silent on this computer, if that's turned on.
     silencer: Option<Silencer>,
     sources: Vec<SourceEntry>,
@@ -273,6 +316,8 @@ impl App {
                 dir,
                 hub,
                 capture: None,
+                pausing: None,
+                played: false,
                 silencer: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
@@ -900,11 +945,35 @@ impl App {
             bar.check_item(ID_PAUSE, on);
         }
         self.save_settings();
-        self.say(if on {
-            "The source app will be paused when the last speaker goes off."
-        } else {
-            "The source app will keep playing when the last speaker goes off."
+        if !on {
+            self.say("The source app will keep playing when the last speaker goes off.");
+            return;
+        }
+        let TrackSource::App { name, .. } = self.track_source() else {
+            self.say("This source can't be paused. Choose an app to have it paused when the last speaker goes off.");
+            return;
+        };
+        // Asking Windows can take a moment, so it's done on a worker thread.
+        let source = self.state.borrow().settings.source.clone();
+        let _ = thread::Builder::new().name("can pause".into()).spawn(move || {
+            let can_pause = audio::can_pause(&name);
+            post_to_ui(move || with_app(|app| app.pause_checked(&source, can_pause)));
         });
+    }
+
+    /// Says whether the source can be paused, unless the source or the setting has changed since.
+    fn pause_checked(&self, source: &str, can_pause: bool) {
+        let current = {
+            let state = self.state.borrow();
+            state.settings.pause_source && state.settings.source == source
+        };
+        if current {
+            self.say(if can_pause {
+                "The source app will be paused when the last speaker goes off."
+            } else {
+                "This source can't be paused, as it isn't in the Windows media controls. That may change once it plays."
+            });
+        }
     }
 
     /// The app to pause once no speaker is on, if that's turned on.
@@ -1028,6 +1097,12 @@ impl App {
             }
             _ => None,
         };
+        // The last capture may still be waiting for the app to pause, and two would both fill the hub.
+        // It ends after the app is silenced again, so the app isn't heard in between.
+        let pausing = self.state.borrow_mut().pausing.take();
+        if let Some(pausing) = pausing {
+            pausing.end();
+        }
         match Capture::start_silenced(source, hub, silenced) {
             Ok(capture) => {
                 self.state.borrow_mut().capture = Some(capture);
@@ -1051,9 +1126,15 @@ impl App {
         }
     }
 
+    /// Stops capturing if a speaker that couldn't start was the last one. The app is only paused if
+    /// another speaker had been playing it, and went off while this one was connecting.
     fn stop_capture_if_idle(&self) {
-        let idle = !self.state.borrow().speakers.iter().any(Speaker::is_on);
-        if idle {
+        if self.state.borrow().speakers.iter().any(Speaker::is_on) {
+            return;
+        }
+        if self.state.borrow().played {
+            self.speakers_ended();
+        } else {
             let capture = self.state.borrow_mut().capture.take();
             drop(capture);
         }
@@ -1065,13 +1146,16 @@ impl App {
         if self.state.borrow().speakers.iter().any(Speaker::is_on) {
             return;
         }
+        self.state.borrow_mut().played = false;
+        self.pause_and_stop();
+    }
+
+    /// Stops capturing, once the app has paused if that's turned on.
+    fn pause_and_stop(&self) {
         let Some(capture) = self.state.borrow_mut().capture.take() else { return };
         if let Some(app) = self.app_to_pause() {
-            // The capture goes with the thread, or ends here if there's no thread.
-            let _ = thread::Builder::new().name("pause".into()).spawn(move || {
-                pause_app(&app);
-                drop(capture);
-            });
+            let pausing = Pausing::start(capture, move || pause_app(&app));
+            self.state.borrow_mut().pausing = pausing;
         }
     }
 
@@ -1314,7 +1398,11 @@ impl App {
         match kind {
             Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, delay) {
                 Ok(link) => {
-                    self.state.borrow_mut().speakers[index].state = Power::On(link);
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.speakers[index].state = Power::On(link);
+                        state.played = true;
+                    }
                     self.refresh_row(index);
                     self.say(&format!("{name} on."));
                 }
@@ -1382,6 +1470,7 @@ impl App {
                     speaker.state = Power::On(link);
                     speaker.volume = volume;
                     speaker.pending_volume = None;
+                    state.played = true;
                 }
                 self.refresh_row(index);
                 self.show_volume(index);
@@ -1791,16 +1880,11 @@ impl App {
             tray.remove_icon();
             tray.destroy();
         }
-        let capturing = self.state.borrow().capture.is_some();
-        if let Some(app) = self.app_to_pause().filter(|_| capturing) {
-            let (done, wait) = mpsc::channel();
-            let started = thread::Builder::new().name("pause".into()).spawn(move || {
-                pause_app(&app);
-                let _ = done.send(());
-            });
-            if started.is_ok() {
-                let _ = wait.recv_timeout(PAUSE_WAIT);
-            }
+        self.pause_and_stop();
+        // The last speaker may also have gone off just before, with the app still being paused.
+        let pausing = self.state.borrow_mut().pausing.take();
+        if let Some(pausing) = pausing {
+            pausing.wait(PAUSE_WAIT);
         }
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {
@@ -1923,9 +2007,17 @@ fn refused_message(name: &str, mac: bool, apple_tv: bool, owner_only: bool) -> S
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
-    use super::{Kind, Source, SourceEntry, Speaker, audio, refused_message, source_index, source_refresh};
+    use super::{Kind, Pausing, Source, SourceEntry, Speaker, audio, refused_message, source_index, source_refresh};
 
     #[test]
     fn an_apple_tv_that_wants_a_code_isnt_blamed_on_its_setting() {
@@ -1935,6 +2027,58 @@ mod tests {
         // Others are still told what to change.
         assert!(refused_message("Studio", true, false, true).contains("Allow AirPlay for"));
         assert!(refused_message("Kitchen", false, false, false).ends_with("Then turn Kitchen on again."));
+    }
+
+    /// Stands in for a capture, which takes a moment to end.
+    struct Slow(Arc<AtomicBool>);
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            thread::sleep(Duration::from_millis(50));
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn a_capture_kept_for_a_pause_can_be_ended_early() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (release, pause) = mpsc::channel::<()>();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = pause.recv();
+        })
+        .unwrap();
+        assert!(!ended.load(Ordering::Acquire));
+        // The app is still being paused, but the capture has gone by the time this returns.
+        pausing.end();
+        assert!(ended.load(Ordering::Acquire));
+        drop(release);
+    }
+
+    #[test]
+    fn a_capture_already_ending_is_waited_for() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (paused, wait) = mpsc::channel();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = paused.send(());
+        })
+        .unwrap();
+        wait.recv().unwrap();
+        pausing.end();
+        assert!(ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_capture_is_kept_until_the_app_has_paused() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        let (report, early) = mpsc::channel();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = report.send(seen.load(Ordering::Acquire));
+        })
+        .unwrap();
+        pausing.wait(Duration::from_secs(5));
+        assert!(!early.recv().unwrap());
+        assert!(ended.load(Ordering::Acquire));
     }
 
     fn entry(key: &str, source: Source) -> SourceEntry {

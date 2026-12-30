@@ -90,7 +90,7 @@ If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again 
 
 Choose **Source**, **Pause the source when the last speaker goes off** to have AirTandem pause the source app when you turn off the last speaker, when that speaker stops by itself, or when you close AirTandem. Otherwise the app plays on, and you may hear it on this computer. This is off by default, and AirTandem remembers it.
 
-It works with apps that show their track in the Windows media controls. Others play on. AirTandem doesn't start the app again when you turn a speaker back on.
+It works with apps that show their track in the Windows media controls. Others play on, and AirTandem tells you when you turn this on if the source is one of them. AirTandem doesn't start the app again when you turn a speaker back on.
 
 ## Turning speakers on and off
 

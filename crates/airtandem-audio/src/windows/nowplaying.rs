@@ -178,6 +178,12 @@ pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
     press_media_key(command)
 }
 
+/// Whether [`pause`] can reach an app. Some only have a media session once they've played something.
+pub fn can_pause(app: &str) -> bool {
+    let _com = Com::init();
+    find_session(Some(&app.to_lowercase())).is_some()
+}
+
 /// Pauses an app through its media session, and says whether it's paused now. Unlike [`control`], this
 /// never presses the media key: that could start an app that's already paused, or reach another one.
 pub fn pause(app: &str) -> bool {
