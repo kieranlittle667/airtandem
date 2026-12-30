@@ -950,7 +950,7 @@ impl App {
             return;
         }
         let TrackSource::App { name, .. } = self.track_source() else {
-            self.say("This source can't be paused. Choose an app to have it paused when the last speaker goes off.");
+            self.say("Pausing is on, but only apps can be paused. Choose an app as the source.");
             return;
         };
         // Asking Windows can take a moment, so it's done on a worker thread.
@@ -971,7 +971,7 @@ impl App {
             self.say(if can_pause {
                 "The source app will be paused when the last speaker goes off."
             } else {
-                "This source can't be paused, as it isn't in the Windows media controls. That may change once it plays."
+                "Pausing is on, but this app isn't in the Windows media controls. It may be once it plays."
             });
         }
     }
