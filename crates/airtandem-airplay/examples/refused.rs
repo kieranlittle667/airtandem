@@ -10,7 +10,14 @@ fn main() {
         .find(|d| d.name == name)
         .expect("receiver not found");
     let hub = airtandem_audio::Hub::new();
-    match airtandem_airplay::Session::start(&device, hub.tap(0), None, &airtandem_airplay::Metadata::default(), None) {
+    match airtandem_airplay::Session::start(
+        &device,
+        hub.tap(0),
+        None,
+        &airtandem_airplay::Metadata::default(),
+        None,
+        None,
+    ) {
         Ok(session) => {
             println!("accepted over AirPlay {}; stopping", session.version);
             session.stop();

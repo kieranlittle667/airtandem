@@ -1,4 +1,4 @@
-//! Keeps AirPlay passwords in the settings file encrypted, with the Windows data protection API,
+//! Keeps AirPlay passwords and pairings in the settings file encrypted, with the Windows data protection API,
 //! so only this Windows account on this computer can read them.
 //!
 //! A saved password looks like `dpapi:` followed by hex. Plain passwords, from older versions, are
@@ -65,7 +65,7 @@ pub fn open(saved: &str) -> Option<String> {
     String::from_utf8(transform(&bytes, false)?).ok()
 }
 
-/// For `#[serde(with)]` on the passwords by speaker id.
+/// For `#[serde(with)]` on the passwords and pairings by speaker id.
 pub mod passwords {
     use super::*;
 
@@ -76,7 +76,7 @@ pub mod passwords {
                 Some(sealed) => Some((id, sealed)),
                 None => {
                     // Asked for again next time, rather than written down in plain text.
-                    tracing::warn!("couldn't encrypt an AirPlay password, so it isn't saved");
+                    tracing::warn!("couldn't encrypt an AirPlay password or pairing, so it isn't saved");
                     None
                 }
             })
@@ -91,7 +91,9 @@ pub mod passwords {
             .filter_map(|(id, value)| match open(&value) {
                 Some(password) => Some((id, password)),
                 None => {
-                    tracing::warn!("a saved AirPlay password couldn't be decrypted, so it will be asked for again");
+                    tracing::warn!(
+                        "a saved AirPlay password or pairing couldn't be decrypted, so it will be asked for again"
+                    );
                     None
                 }
             })

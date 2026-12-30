@@ -2,9 +2,11 @@
 //!
 //! Receivers that take unencrypted audio get AirPlay 1: uncompressed ALAC over RTP, controlled over
 //! RTSP, with an optional password. Receivers that insist on AirPlay 2, such as Apple TVs and
-//! Macs, get transient pairing, which works when they're set to let anyone on the network play.
+//! Macs, get transient pairing, which works when they're set to let anyone on the network play. An
+//! Apple TV that wants a code is paired with once, and recognises AirTandem after that.
 //! The protocol details follow pyatv and RAOP-Player.
 
+mod code;
 mod nowplaying;
 pub mod pairing;
 mod ptp;
@@ -23,6 +25,7 @@ use std::{
 };
 
 use airtandem_audio::Tap;
+pub use code::{Credentials, Pairing};
 use pairing::{HapCipher, derive_key};
 use remote::RemoteCommand;
 use rtsp::{Response, Rtsp};
@@ -239,8 +242,11 @@ pub struct Metadata {
 pub enum Error {
     /// The receiver wants a password and none was given, or it was wrong.
     PasswordNeeded,
-    /// The receiver only allows devices it has paired with, which AirTandem can't do yet.
+    /// The receiver only allows devices it has paired with, or has forgotten this one. An Apple TV
+    /// can be paired with using [`Pairing`].
     PairingNeeded,
+    /// The code typed in isn't the one the receiver showed.
+    WrongCode,
     /// The receiver only allows devices signed in to its owner's account, which AirTandem can't
     /// be. A Mac does this when AirPlay is allowed for the current user only.
     OwnerOnly,
@@ -252,6 +258,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::PasswordNeeded => f.write_str("the speaker needs a password"),
             Self::PairingNeeded => f.write_str("the speaker only accepts devices paired with it"),
+            Self::WrongCode => f.write_str("the code was wrong"),
             Self::OwnerOnly => f.write_str("the speaker only accepts devices signed in to its owner's account"),
             Self::Failed(reason) => f.write_str(reason),
         }
@@ -457,9 +464,17 @@ fn parse_transport(header: &str, name: &str) -> Option<u16> {
     header.split(';').find_map(|part| part.trim().strip_prefix(&format!("{name}="))?.parse().ok())
 }
 
+/// Opens the control connection.
+fn reach(device: &AirPlayDevice) -> std::io::Result<Rtsp> {
+    let mut rtsp = Rtsp::connect(SocketAddr::from((device.address, device.port)))?;
+    if device.is_apple_tv() {
+        rtsp.call_itself_airplay();
+    }
+    Ok(rtsp)
+}
+
 fn begin(device: &AirPlayDevice) -> Result<(Rtsp, Sockets)> {
-    let rtsp = Rtsp::connect(SocketAddr::from((device.address, device.port)))
-        .map_err(|e| Error::Failed(format!("couldn't reach the speaker: {e}")))?;
+    let rtsp = reach(device).map_err(|e| Error::Failed(format!("couldn't reach the speaker: {e}")))?;
     let sockets = Sockets::bind(rtsp.local).map_err(|e| Error::Failed(format!("couldn't open a port: {e}")))?;
     Ok((rtsp, sockets))
 }
@@ -646,16 +661,14 @@ fn timing_peer(clock: &ptp::Clock, local: IpAddr) -> plist::Dictionary {
     peer
 }
 
-fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
-    // First, as there's no point in connecting if another program has the clock's ports.
-    let clock = with_ptp
-        .then(ptp::Clock::get)
-        .transpose()
-        .map_err(|e| Error::Failed(format!("couldn't start the clock the speaker needs: {e}")))?;
-    let (mut rtsp, sockets) = begin(device)?;
+/// Pairs for this connection only, and returns the shared secret that keys it.
+fn pair_for_now(rtsp: &mut Rtsp, device: &AirPlayDevice) -> Result<Vec<u8>> {
     let pairing_headers = [("X-Apple-HKP", "4".to_owned()), ("Connection", "keep-alive".to_owned())];
-    // Older receivers don't know this, and that's fine.
-    let _ = rtsp.request("POST", Some("/pair-pin-start"), &pairing_headers, None, None);
+    // Older receivers don't know this, and that's fine. An Apple TV would show a code that nobody is
+    // going to be asked for.
+    if !device.is_apple_tv() {
+        let _ = rtsp.request("POST", Some("/pair-pin-start"), &pairing_headers, None, None);
+    }
     let first = pairing::transient_start();
     let response =
         rtsp.request("POST", Some("/pair-setup"), &pairing_headers, Some(("application/octet-stream", &first)), None)?;
@@ -672,6 +685,20 @@ fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
     if !(200..300).contains(&response.status) || refused {
         return Err(Error::PairingNeeded);
     }
+    Ok(shared)
+}
+
+fn setup_two(device: &AirPlayDevice, with_ptp: bool, credentials: Option<&Credentials>) -> Result<Setup> {
+    // First, as there's no point in connecting if another program has the clock's ports.
+    let clock = with_ptp
+        .then(ptp::Clock::get)
+        .transpose()
+        .map_err(|e| Error::Failed(format!("couldn't start the clock the speaker needs: {e}")))?;
+    let (mut rtsp, sockets) = begin(device)?;
+    let shared = match credentials {
+        Some(credentials) => code::verify(&mut rtsp, credentials)?,
+        None => pair_for_now(&mut rtsp, device)?,
+    };
     rtsp.encrypt(HapCipher::new(
         &derive_key(&shared, "Control-Salt", "Control-Write-Encryption-Key"),
         &derive_key(&shared, "Control-Salt", "Control-Read-Encryption-Key"),
@@ -705,6 +732,7 @@ fn setup_two(device: &AirPlayDevice, with_ptp: bool) -> Result<Setup> {
     check(&response, "the session")?;
     let reply = plist_reply(&response)?;
     let event_port = integer(&reply, "eventPort").ok_or("the speaker didn't give an event port")?;
+    debug!("opening the event channel on port {event_port}");
     background.events =
         Some(EventChannel::open(SocketAddr::from((device.address, event_port)), &shared, rtsp.active_remote)?);
     if let Some(clock) = &clock {
@@ -770,15 +798,20 @@ fn shared_versions(devices: &[&AirPlayDevice]) -> Vec<Version> {
 
 /// Sets up every one of `devices` at once with `version`, so none waits long for its audio. If one
 /// fails, the rest are let go.
-fn set_up_together(devices: &[&AirPlayDevice], version: Version, password: Option<&str>) -> Result<Vec<Setup>> {
+fn set_up_together(
+    devices: &[&AirPlayDevice],
+    version: Version,
+    password: Option<&str>,
+    credentials: Option<&Credentials>,
+) -> Result<Vec<Setup>> {
     let results: Vec<(&AirPlayDevice, Result<Setup>)> = thread::scope(|scope| {
         let threads: Vec<_> = devices
             .iter()
             .map(|device| {
                 let thread = scope.spawn(move || match version {
                     Version::One => setup_one(device, password),
-                    Version::Two => setup_two(device, false),
-                    Version::TwoPtp => setup_two(device, true),
+                    Version::Two => setup_two(device, false, credentials),
+                    Version::TwoPtp => setup_two(device, true, credentials),
                 });
                 (*device, thread)
             })
@@ -812,11 +845,15 @@ fn set_up_together(devices: &[&AirPlayDevice], version: Version, password: Optio
 /// Connects to a receiver, or to both halves of a stereo pair. Tries AirPlay 2 or 1 as they suit,
 /// then the other if the first fails. A pair always uses the same version for both, as one half
 /// falling back alone could put them out of step.
-fn connect(devices: &[&AirPlayDevice], password: Option<&str>) -> Result<(Vec<Setup>, Version)> {
+fn connect(
+    devices: &[&AirPlayDevice],
+    password: Option<&str>,
+    credentials: Option<&Credentials>,
+) -> Result<(Vec<Setup>, Version)> {
     let mut last = Error::Failed("the speaker couldn't be set up".into());
     let mut refused = None;
     for version in shared_versions(devices) {
-        match set_up_together(devices, version, password) {
+        match set_up_together(devices, version, password, credentials) {
             Ok(ready) => return Ok((ready, version)),
             // A password problem won't go away with the other version.
             Err(Error::PasswordNeeded) => return Err(Error::PasswordNeeded),
@@ -844,15 +881,17 @@ pub struct Session {
 impl Session {
     /// Connects and starts the audio from `tap`. A volume (0 to 100) is only sent if one is given;
     /// otherwise the receiver keeps its own. A stereo pair only starts if both halves can.
+    /// `credentials` are for a receiver that's been paired with using a code.
     pub fn start(
         device: &AirPlayDevice,
         tap: Tap,
         volume: Option<u8>,
         metadata: &Metadata,
         password: Option<&str>,
+        credentials: Option<&Credentials>,
     ) -> Result<Self> {
         let devices: Vec<&AirPlayDevice> = std::iter::once(device).chain(device.partner.as_deref()).collect();
-        let (ready, version) = connect(&devices, password)?;
+        let (ready, version) = connect(&devices, password, credentials)?;
         Self::run(ready, version, tap, volume, metadata, password)
     }
 
@@ -1221,7 +1260,7 @@ mod tests {
         // Neither can finish AirPlay 2 here, so both are asked again for AirPlay 1, together.
         let (first, second) = (receiver(true), receiver(false));
         let (lead, partner) = (device(first.0, mini, true), device(second.0, mini, true));
-        let (ready, version) = connect(&[&lead, &partner], None).unwrap();
+        let (ready, version) = connect(&[&lead, &partner], None, None).unwrap();
         assert_eq!((ready.len(), version), (2, Version::One));
         for (_, asked) in [&first, &second] {
             let asked = asked.lock().unwrap();
@@ -1231,7 +1270,7 @@ mod tests {
         // If one can't do AirPlay 1 either, the pair fails, and the one that was ready is let go.
         drop(ready);
         let gone = device(1, mini, true);
-        assert!(set_up_together(&[&lead, &gone], Version::One, None).is_err());
+        assert!(set_up_together(&[&lead, &gone], Version::One, None, None).is_err());
         assert!(first.1.lock().unwrap().iter().any(|line| line.starts_with("TEARDOWN")));
     }
 

@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airtandem_airplay::remote::{Remote, RemoteCommand};
+use airtandem_airplay::{
+    Credentials, Pairing,
+    remote::{Remote, RemoteCommand},
+};
 use airtandem_audio::{
     Adjustments, Hub,
     effects::{BANDS, MAX_GAIN_DB},
@@ -113,6 +116,8 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
+    /// Whether an Apple TV is being paired with.
+    pairing: bool,
     /// Takes play, pause and volume requests from AirPlay speakers.
     remote: Option<Remote>,
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
@@ -268,6 +273,7 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
+                pairing: false,
                 remote: None,
                 remotes: Arc::default(),
                 muted: HashMap::new(),
@@ -1272,9 +1278,10 @@ impl App {
                 };
                 self.refresh_row(index);
                 self.say(&format!("Connecting to {name}."));
-                let (password, known) = {
+                let (password, credentials, known) = {
                     let state = self.state.borrow();
-                    (state.settings.passwords.get(&id).cloned(), state.track.clone())
+                    let credentials = state.settings.pairings.get(&id).and_then(|saved| saved.parse().ok());
+                    (state.settings.passwords.get(&id).cloned(), credentials, state.track.clone())
                 };
                 let source = self.track_source();
                 let started = thread::Builder::new().name("connect".into()).spawn(move || {
@@ -1283,7 +1290,8 @@ impl App {
                     let artwork = kind.shows_artwork();
                     let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
                     let track = if known_enough { known } else { source.read(true) };
-                    let result = speakers::connect(kind, hub, delay, saved.airplay_volume, password, &track);
+                    let result =
+                        speakers::connect(kind, hub, delay, saved.airplay_volume, password, credentials, &track);
                     post_to_ui(move || with_app(|app| app.connected(&id, attempt, result, &track)));
                 });
                 if started.is_err() {
@@ -1331,8 +1339,9 @@ impl App {
                 self.stop_capture_if_idle();
                 match error {
                     ConnectError::Password => self.ask_password(index, &name),
-                    ConnectError::Refused { mac, apple_tv, owner_only } => {
-                        self.alert(&refused_message(&name, mac, apple_tv, owner_only));
+                    ConnectError::Refused { apple_tv: true, owner_only: false, .. } => self.pair(id, &name, false),
+                    ConnectError::Refused { mac, owner_only, .. } => {
+                        self.alert(&refused_message(&name, mac, owner_only));
                     }
                     ConnectError::Failed(error) => self.say(&format!("Couldn't connect to {name}: {error}")),
                 }
@@ -1360,6 +1369,72 @@ impl App {
         // The list may have changed while the dialog was open.
         if let Some(index) = self.index_of(&id) {
             self.turn_on(index);
+        }
+    }
+
+    /// Has an Apple TV show a code, to pair with it. `again` is whether the last code was wrong.
+    fn pair(&self, id: &str, name: &str, again: bool) {
+        let device = self.index_of(id).and_then(|index| match &self.state.borrow().speakers[index].kind {
+            Kind::AirPlay { device, .. } => Some(device.clone()),
+            _ => None,
+        });
+        let Some(device) = device else { return };
+        // One at a time, as each needs an answer.
+        if std::mem::replace(&mut self.state.borrow_mut().pairing, true) {
+            self.say(&format!("{name} needs a code. Turn it on again to pair with it."));
+            return;
+        }
+        self.say(&format!("Asking {name} for a code."));
+        let (id, name) = (id.to_owned(), name.to_owned());
+        let started = thread::Builder::new().name("pair".into()).spawn(move || {
+            let result = Pairing::start(&device);
+            post_to_ui(move || with_app(|app| app.ask_code(id, name, again, result)));
+        });
+        if started.is_err() {
+            self.state.borrow_mut().pairing = false;
+        }
+    }
+
+    /// Asks for the code an Apple TV is showing, then pairs with it.
+    fn ask_code(&self, id: String, name: String, again: bool, result: Result<Pairing, airtandem_airplay::Error>) {
+        let pairing = match result {
+            Ok(pairing) => pairing,
+            Err(error) => return self.paired(&id, &name, Err(error)),
+        };
+        let message = code_message(&name, again);
+        let dialog = TextEntryDialog::builder(&self.frame, &message, "Pair with Apple TV").build();
+        let answer = if dialog.show_modal() == ID_OK { dialog.get_value() } else { None };
+        let code: String = answer.unwrap_or_default().split_whitespace().collect();
+        if code.is_empty() {
+            self.state.borrow_mut().pairing = false;
+            self.say(&format!("{name} off."));
+            return;
+        }
+        self.say(&format!("Pairing with {name}."));
+        let started = thread::Builder::new().name("pair".into()).spawn(move || {
+            let result = pairing.finish(&code);
+            post_to_ui(move || with_app(|app| app.paired(&id, &name, result)));
+        });
+        if started.is_err() {
+            self.state.borrow_mut().pairing = false;
+        }
+    }
+
+    /// Remembers an Apple TV that's been paired with and turns it on, or says what went wrong.
+    fn paired(&self, id: &str, name: &str, result: Result<Credentials, airtandem_airplay::Error>) {
+        self.state.borrow_mut().pairing = false;
+        tracing::debug!(name, error = ?result.as_ref().err(), "pairing ended");
+        match result {
+            Ok(credentials) => {
+                self.state.borrow_mut().settings.pairings.insert(id.to_owned(), credentials.to_string());
+                self.save_settings();
+                // It may have been turned on some other way in the meantime.
+                if let Some(index) = self.index_of(id).filter(|i| !self.state.borrow().speakers[*i].is_on()) {
+                    self.turn_on(index);
+                }
+            }
+            Err(airtandem_airplay::Error::WrongCode) => self.pair(id, name, true),
+            Err(error) => self.alert(&format!("Couldn't pair with {name}: {error}.")),
         }
     }
 
@@ -1822,17 +1897,18 @@ fn tray_icon() -> Option<Bitmap> {
     Bitmap::from_rgba(&pixels, SIZE, SIZE)
 }
 
+/// What to ask someone whose Apple TV is showing a code.
+fn code_message(name: &str, again: bool) -> String {
+    if again {
+        format!("That code wasn't right, so {name} is showing a new one. Enter the new code.")
+    } else {
+        format!("{name} only accepts devices it has paired with. Enter the code shown on the TV.")
+    }
+}
+
 /// What to tell someone whose AirPlay speaker won't let AirTandem play, and which setting to
 /// change.
-fn refused_message(name: &str, mac: bool, apple_tv: bool, owner_only: bool) -> String {
-    if apple_tv && !owner_only {
-        // Many want this even when they let anyone on the network play.
-        return format!(
-            "{name} only accepts AirPlay from devices it has paired with, using a code shown on the TV. AirTandem \
-             can't pair with a code yet.\n\nOn the Apple TV, open Settings, choose AirPlay and HomeKit, and check that \
-             Allow Access is set to Anyone on the Same Network. If it already is, AirTandem can't play to {name}."
-        );
-    }
+fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
     let why = if owner_only {
         format!(
             "{name} only accepts AirPlay from devices signed in to the same Apple Account, so AirTandem can't play to it."
@@ -1856,13 +1932,9 @@ mod tests {
     use super::{Kind, Source, SourceEntry, Speaker, audio, refused_message, source_index, source_refresh};
 
     #[test]
-    fn an_apple_tv_that_wants_a_code_isnt_blamed_on_its_setting() {
-        let message = refused_message("Living Room", false, true, false);
-        assert!(message.contains("a code shown on the TV"));
-        assert!(message.ends_with("If it already is, AirTandem can't play to Living Room."));
-        // Others are still told what to change.
-        assert!(refused_message("Studio", true, false, true).contains("Allow AirPlay for"));
-        assert!(refused_message("Kitchen", false, false, false).ends_with("Then turn Kitchen on again."));
+    fn a_speaker_that_refuses_is_explained() {
+        assert!(refused_message("Studio", true, true).contains("Allow AirPlay for"));
+        assert!(refused_message("Kitchen", false, false).ends_with("Then turn Kitchen on again."));
     }
 
     fn entry(key: &str, source: Source) -> SourceEntry {
