@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airtandem_airplay::AirPlayDevice;
+use airtandem_airplay::{AirPlayDevice, Credentials};
 use airtandem_audio::{
     Delay, Hub, TapCloser, WavStream,
     windows::{Device, Gain, LocalOutput, NowPlaying},
@@ -503,6 +503,7 @@ pub fn connect(
     delay: Delay,
     airplay_volume: Option<u8>,
     password: Option<String>,
+    credentials: Option<Credentials>,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), ConnectError> {
     match kind {
@@ -512,7 +513,15 @@ pub fn connect(
             let tap = hub.tap_with(delay.clone());
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
+            let started = airtandem_airplay::Session::start(
+                &device,
+                tap,
+                airplay_volume,
+                &metadata,
+                password.as_deref(),
+                credentials.as_ref(),
+            );
+            match started {
                 Ok(session) => {
                     // A Sonos doesn't send its volume when it starts, but it can be asked over UPnP,
                     // where the scale is the same.

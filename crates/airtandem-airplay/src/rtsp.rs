@@ -16,6 +16,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const USER_AGENT: &str = concat!("AirTandem/", env!("CARGO_PKG_VERSION"));
+/// What to call ourselves to an Apple TV. From tvOS 27, and perhaps before, it refuses everything
+/// from a sender that doesn't say it's AirPlay. This is the version pyatv gives.
+const AIRPLAY_AGENT: &str = "AirPlay/320.20";
 
 #[derive(Debug)]
 pub struct Response {
@@ -38,6 +41,7 @@ struct Challenge {
 
 pub struct Rtsp {
     stream: TcpStream,
+    user_agent: &'static str,
     cipher: Option<HapCipher>,
     /// Decrypted bytes received but not yet read.
     received: Vec<u8>,
@@ -78,6 +82,7 @@ impl Rtsp {
         let local = stream.local_addr()?.ip();
         Ok(Self {
             stream,
+            user_agent: USER_AGENT,
             cipher: None,
             received: Vec::new(),
             cseq: 0,
@@ -89,6 +94,11 @@ impl Rtsp {
             challenge: None,
             session: None,
         })
+    }
+
+    /// From now on, requests say they come from AirPlay rather than AirTandem.
+    pub fn call_itself_airplay(&mut self) {
+        self.user_agent = AIRPLAY_AGENT;
     }
 
     /// From now on, everything sent and received is encrypted.
@@ -145,7 +155,8 @@ impl Rtsp {
         let uri = uri.map_or_else(|| self.uri(), str::to_owned);
         // Pairing goes over HTTP on the same connection; everything else, /feedback included, is RTSP.
         let protocol = if uri.starts_with("/pair") { "HTTP/1.1" } else { "RTSP/1.0" };
-        let mut text = format!("{method} {uri} {protocol}\r\nCSeq: {}\r\nUser-Agent: {USER_AGENT}\r\n", self.cseq);
+        let mut text =
+            format!("{method} {uri} {protocol}\r\nCSeq: {}\r\nUser-Agent: {}\r\n", self.cseq, self.user_agent);
         text += &format!(
             "DACP-ID: {}\r\nActive-Remote: {}\r\nClient-Instance: {}\r\n",
             self.dacp_id, self.active_remote, self.dacp_id
@@ -177,7 +188,13 @@ impl Rtsp {
             None => data,
         };
         self.stream.write_all(&data).map_err(|e| format!("couldn't send to the receiver: {e}"))?;
-        self.read_response()
+        let response = self.read_response();
+        // What's in them is left out, as it can hold keys.
+        match &response {
+            Ok(response) => tracing::debug!("{method} {uri} was answered with {}", response.status),
+            Err(error) => tracing::debug!("{method} {uri} failed: {error}"),
+        }
+        response
     }
 
     /// Reads more from the connection into `received`.

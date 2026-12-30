@@ -1,6 +1,6 @@
 [package]
 name = "airtandem-airplay"
-description = "Streams live audio to AirPlay receivers, with AirPlay 1 and AirPlay 2 transient pairing"
+description = "Streams live audio to AirPlay receivers, with AirPlay 1 and AirPlay 2 pairing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ publish.workspace = true
 airtandem-audio.workspace = true
 airtandem-mdns.workspace = true
 chacha20poly1305 = "0.10"
+ed25519-dalek = "2"
 getrandom = "0.4"
 hkdf = "0.12"
 md-5 = "0.10"
@@ -19,6 +20,7 @@ plist = "1.7"
 sha2 = "0.10"
 srp = "0.6"
 tracing.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [lints]
 workspace = true

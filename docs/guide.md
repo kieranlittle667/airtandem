@@ -120,7 +120,16 @@ If an AirPlay speaker needs a password, AirTandem asks for it the first time you
 
 A Mac only accepts AirTandem if it lets anyone on the network play to it. On the Mac, open System Settings, General, AirDrop & Handoff, and set Allow AirPlay for to Anyone on the Same Network or Everyone. A Mac set to Current User only accepts devices signed in to the same Apple Account, which AirTandem can't be. If you turn on a Mac set like this, AirTandem shows a message saying which setting to change.
 
-An Apple TV may only accept devices that have paired with it by entering a code shown on the TV. AirTandem can't do this yet, and shows a message saying so. This can happen even if Allow Access, under Settings, AirPlay and HomeKit, is set to Anyone on the Same Network.
+An Apple TV may only accept devices that have paired with it, even if Allow Access, under Settings, AirPlay and HomeKit, is set to Anyone on the Same Network. To pair with it:
+
+1. In AirTandem, turn on the Apple TV in the Speakers list. The TV shows a code.
+2. Type the code in the **Pair with Apple TV** window and press Enter.
+
+The Apple TV then turns on. If the code was wrong, the TV shows a new one and AirTandem asks again. To give up, press Escape.
+
+You only need to do this once. AirTandem saves the pairing in `settings.json`, encrypted in the same way as [passwords](#airplay-passwords). If the Apple TV forgets AirTandem, you're asked for a code again the next time you turn it on.
+
+If the Apple TV accepts the code but never starts playing, check that Windows Firewall allows incoming connections to AirTandem. The Apple TV has to reach this computer to keep time with it.
 
 ## What's playing
 
@@ -309,12 +318,12 @@ $env:AIRTANDEM_LOG = 'debug'
 .\AirTandem.exe
 ```
 
-Reproduce the problem, then exit and start AirTandem normally to return to the usual logging level. Review any log excerpt before sharing it. **Keep settings.json private** because it can contain AirPlay passwords.
+Reproduce the problem, then exit and start AirTandem normally to return to the usual logging level. Review any log excerpt before sharing it. **Keep settings.json private** because it can contain AirPlay passwords and pairings.
 
 ## Known limitations
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
-- Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs).
+- Apple TVs and Macs that only allow devices on the same Apple Account can't be used, nor can Macs that ask for an on-screen code. See [Apple TVs and Macs](#apple-tvs-and-macs).
 - AirTandem can silence an app on this computer while sending it, but not all system audio, inputs or screen readers.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.
