@@ -34,6 +34,9 @@ pub struct Settings {
     /// Whether an app being sent is silent on this computer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub silence_source: bool,
+    /// Whether the app being sent is paused when the last speaker goes off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pause_source: bool,
     /// By speaker id.
     pub speakers: BTreeMap<String, SpeakerSettings>,
     /// AirPlay passwords, by speaker id. Saved encrypted for this Windows account.
