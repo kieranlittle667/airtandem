@@ -140,7 +140,7 @@ If the Apple TV accepts the code but never starts playing, check that Windows Fi
 
 ## What's playing
 
-AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on. Google Cast devices keep showing that track, as Google's receiver can't change it without interrupting the sound. To update it, turn the device off and on again.
+AirTandem sends the title, artist, album and cover art of what's playing to AirPlay speakers that can show it, and updates it when the track changes. Google Cast and UPnP speakers get the track that was playing when they were turned on, and keep showing it, as it can't be changed without interrupting the sound. To update it, turn the speaker off and on again.
 
 AirTandem can read what's playing from:
 
