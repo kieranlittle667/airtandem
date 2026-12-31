@@ -55,6 +55,12 @@ pub(crate) fn device(id: Option<&str>, direction: Direction) -> windows_core::Re
     }
 }
 
+/// The id of the output Windows plays to unless told otherwise.
+pub(crate) fn default_output() -> windows_core::Result<String> {
+    // SAFETY: a plain COM call on a live device.
+    unsafe { device(None, Direction::Output)?.GetId().map(take_string) }
+}
+
 pub(crate) fn take_string(text: windows_core::PWSTR) -> String {
     // SAFETY: the string was allocated by COM for us; it is read once and freed.
     unsafe {

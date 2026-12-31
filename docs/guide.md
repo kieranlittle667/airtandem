@@ -70,6 +70,8 @@ AirTandem lists apps with a Windows audio session. If an app is missing, play so
 
 If a refresh can't find your selected app or input, AirTandem pauses streaming and keeps your selection. With a speaker on, you'll hear “Source unavailable. Streaming paused.” Restore the input or start playback in the app and press **F5** to resume on the same speakers. If the source stops by itself, for example because a microphone was unplugged, you'll hear “The source stopped. Streaming paused.” F5 tries it again.
 
+If Windows switches to another output while you're sending, such as when you connect headphones, AirTandem carries on after a short gap. If the speakers stay silent, press **F5**.
+
 To choose a different source, press **Ctrl+L**. Each arrow key changes the source immediately. Press **Ctrl+Shift+T** to turn off all speakers before browsing if you want to avoid sharing other sounds.
 
 ## Silencing the source on this computer

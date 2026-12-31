@@ -12,7 +12,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -48,7 +48,11 @@ impl Part {
         let (started, result) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("capture part".into())
-            .spawn(move || capture::run(&Source::App { pid }, &hub, quiet.as_deref(), None, &stopping, &started))
+            .spawn(move || {
+                // Whether the source is silent is judged by its whole sound, not by each part.
+                let heard = Mutex::new(Instant::now());
+                capture::run(&Source::App { pid }, &hub, quiet.as_deref(), None, &stopping, &heard, &started);
+            })
             .map_err(|e| e.to_string())?;
         // Dropping this also ends the thread.
         let part = Self { tap, stop, thread: Some(thread) };
