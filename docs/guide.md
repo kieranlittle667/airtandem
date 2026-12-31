@@ -9,6 +9,7 @@ AirTandem sends audio from Windows to speakers on your network and on your compu
 - [The main window](#the-main-window)
 - [Choosing what to send](#choosing-what-to-send)
 - [Silencing the source on this computer](#silencing-the-source-on-this-computer)
+- [Pausing the source when the speakers go off](#pausing-the-source-when-the-speakers-go-off)
 - [Turning speakers on and off](#turning-speakers-on-and-off)
 - [Kinds of speaker](#kinds-of-speaker)
 - [What's playing](#whats-playing)
@@ -62,7 +63,7 @@ The status bar shows the last message. AirTandem also sends status announcements
 Press **Ctrl+L** and use the arrow keys to choose a source. The selection takes effect immediately on every connected speaker.
 
 - **All system audio** sends everything playing on the computer except AirTandem's own output. This can include speech, calls and alerts.
-- **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name.
+- **An app** sends that program and its child processes. Selecting a browser can send sound from several tabs. Apps with active audio have “playing” after their name. An app built around a web page goes by its own name, rather than that of the web component its sound comes from.
 - **Input** followed by a device name selects a microphone or line input.
 
 AirTandem lists apps with a Windows audio session. If an app is missing, play something in it and press **F5**.
@@ -78,7 +79,7 @@ To choose a different source, press **Ctrl+L**. Each arrow key changes the sourc
 To hear an app only on your speakers, choose **Source**, **Silence the source on this computer**. While a speaker is on, the app is silent on this computer and everything else, such as your screen reader, is heard as usual. This is off by default, and AirTandem remembers it.
 
 - It only works when an app is the source. All system audio and inputs aren't affected.
-- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. Pause it first if you don't want that.
+- When you turn off the last speaker or close AirTandem, you hear the app on this computer again. To stop that, turn on [pausing the source](#pausing-the-source-when-the-speakers-go-off).
 - Screen readers are never silenced, even if you choose one as the source.
 - Your speakers on this computer still play if you turn them on in the Speakers list.
 - If you change this while a speaker is on, you'll hear a short gap in the sound.
@@ -86,6 +87,12 @@ To hear an app only on your speakers, choose **Source**, **Silence the source on
 AirTandem does this by turning the app's volume in Windows almost all the way down, and turning up what it sends by as much. The volume mixer shows the app at 0 meanwhile. If you change it there, the speakers follow and the app is silenced again.
 
 If AirTandem stops unexpectedly, the app can stay silent. Start AirTandem again to put its volume back, within a few seconds of the app being open, or raise it in the volume mixer.
+
+## Pausing the source when the speakers go off
+
+Choose **Source**, **Pause the source when the last speaker goes off** to have AirTandem pause the source app when you turn off the last speaker, when that speaker stops by itself, or when you close AirTandem. Otherwise the app plays on, and you may hear it on this computer. This is off by default, and AirTandem remembers it.
+
+It works with apps that show their track in the Windows media controls. Others play on, and AirTandem tells you when you turn this on if the source is one of them. AirTandem doesn't start the app again when you turn a speaker back on.
 
 ## Turning speakers on and off
 
@@ -122,7 +129,16 @@ If an AirPlay speaker needs a password, AirTandem asks for it the first time you
 
 A Mac only accepts AirTandem if it lets anyone on the network play to it. On the Mac, open System Settings, General, AirDrop & Handoff, and set Allow AirPlay for to Anyone on the Same Network or Everyone. A Mac set to Current User only accepts devices signed in to the same Apple Account, which AirTandem can't be. If you turn on a Mac set like this, AirTandem shows a message saying which setting to change.
 
-An Apple TV may only accept devices that have paired with it by entering a code shown on the TV. AirTandem can't do this yet, and shows a message saying so. This can happen even if Allow Access, under Settings, AirPlay and HomeKit, is set to Anyone on the Same Network.
+An Apple TV may only accept devices that have paired with it, even if Allow Access, under Settings, AirPlay and HomeKit, is set to Anyone on the Same Network. To pair with it:
+
+1. In AirTandem, turn on the Apple TV in the Speakers list. The TV shows a code.
+2. Type the code in the **Pair with Apple TV** window and press Enter.
+
+The Apple TV then turns on. If the code was wrong, the TV shows a new one and AirTandem asks again. To give up, press Escape.
+
+You only need to do this once. AirTandem saves the pairing in `settings.json`, encrypted in the same way as [passwords](#airplay-passwords). If the Apple TV forgets AirTandem, you're asked for a code again the next time you turn it on.
+
+If the Apple TV accepts the code but never starts playing, check that Windows Firewall allows incoming connections to AirTandem. The Apple TV has to reach this computer to keep time with it.
 
 ## What's playing
 
@@ -311,12 +327,12 @@ $env:AIRTANDEM_LOG = 'debug'
 .\AirTandem.exe
 ```
 
-Reproduce the problem, then exit and start AirTandem normally to return to the usual logging level. Review any log excerpt before sharing it. **Keep settings.json private** because it can contain AirPlay passwords.
+Reproduce the problem, then exit and start AirTandem normally to return to the usual logging level. Review any log excerpt before sharing it. **Keep settings.json private** because it can contain AirPlay passwords and pairings.
 
 ## Known limitations
 
 - Network speakers lag behind, by a couple of seconds for AirPlay and more for others. That suits music better than video.
-- Apple TVs and Macs that only allow devices on the same Apple Account, or that ask for an on-screen code, can't be used. See [Apple TVs and Macs](#apple-tvs-and-macs).
+- Apple TVs and Macs that only allow devices on the same Apple Account can't be used, nor can Macs that ask for an on-screen code. See [Apple TVs and Macs](#apple-tvs-and-macs).
 - AirTandem can silence an app on this computer while sending it, but not all system audio, inputs or screen readers.
 - Audio is sent to network speakers uncompressed, at about 1.4 megabits per second for each speaker. Wi-Fi speakers on a weak connection may stutter.
 - Receiving only plays 16-bit WAV and 16-bit uncompressed audio, so apps that send MP3 or other compressed formats can't play through it.

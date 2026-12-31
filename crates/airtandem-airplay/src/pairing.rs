@@ -10,7 +10,7 @@ use hkdf::Hkdf;
 use num_bigint::BigUint;
 use sha2::{Digest, Sha512};
 
-const PAIR_USER: &str = "Pair-Setup";
+pub(crate) const PAIR_USER: &str = "Pair-Setup";
 const TRANSIENT_PIN: &str = "3939";
 
 pub mod tlv {
@@ -18,11 +18,15 @@ pub mod tlv {
     //! the same type.
 
     pub const METHOD: u8 = 0x00;
+    pub const IDENTIFIER: u8 = 0x01;
     pub const SALT: u8 = 0x02;
     pub const PUBLIC_KEY: u8 = 0x03;
     pub const PROOF: u8 = 0x04;
+    pub const ENCRYPTED: u8 = 0x05;
     pub const SEQUENCE: u8 = 0x06;
     pub const ERROR: u8 = 0x07;
+    pub const SIGNATURE: u8 = 0x0a;
+    pub const NAME: u8 = 0x11;
     pub const FLAGS: u8 = 0x13;
     /// The flag asking for transient pairing.
     pub const TRANSIENT: u8 = 0x10;
@@ -227,7 +231,7 @@ impl HapCipher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -242,11 +246,11 @@ mod tests {
     }
 
     /// The server side of SRP, to check the client agrees with it.
-    fn server(salt: &[u8], b_secret: &BigUint, client_public: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    pub fn server(code: &str, salt: &[u8], b_secret: &BigUint, client_public: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let group = &*srp::groups::G_3072;
         let (n, g) = (&group.n, &group.g);
         let length = n.to_bytes_be().len();
-        let inner = sha512(&[format!("{PAIR_USER}:{TRANSIENT_PIN}").as_bytes()]);
+        let inner = sha512(&[format!("{PAIR_USER}:{code}").as_bytes()]);
         let x = BigUint::from_bytes_be(&sha512(&[salt, &inner]));
         let v = g.modpow(&x, n);
         let k = BigUint::from_bytes_be(&sha512(&[&n.to_bytes_be(), &padded(g, length)]));
@@ -257,6 +261,14 @@ mod tests {
         (big_b.to_bytes_be(), sha512(&[&shared.to_bytes_be()]))
     }
 
+    /// The proof the server expects from a client with the same key.
+    pub fn proof(salt: &[u8], client_public: &[u8], server_public: &[u8], key: &[u8]) -> Vec<u8> {
+        let group = &*srp::groups::G_3072;
+        let (hn, hg) = (sha512(&[&group.n.to_bytes_be()]), sha512(&[&group.g.to_bytes_be()]));
+        let mixed: Vec<u8> = hn.iter().zip(&hg).map(|(p, q)| p ^ q).collect();
+        sha512(&[&mixed, &sha512(&[PAIR_USER.as_bytes()]), salt, client_public, server_public, key])
+    }
+
     #[test]
     fn client_and_server_reach_the_same_key() {
         let salt = [9u8; 16];
@@ -265,7 +277,7 @@ mod tests {
         // The client's public key doesn't depend on B, so work it out first.
         let group = &*srp::groups::G_3072;
         let client_public = group.g.modpow(&BigUint::from_bytes_be(&[0x24; 32]), &group.n).to_bytes_be();
-        let (server_public, server_key) = server(&salt, &b_secret, &client_public);
+        let (server_public, server_key) = server(TRANSIENT_PIN, &salt, &b_secret, &client_public);
         let result = client.respond(PAIR_USER, TRANSIENT_PIN, &salt, &server_public).unwrap();
         assert_eq!(result.public, client_public);
         assert_eq!(result.key, server_key);

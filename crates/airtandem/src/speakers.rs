@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airtandem_airplay::AirPlayDevice;
+use airtandem_airplay::{AirPlayDevice, Credentials};
 use airtandem_audio::{
     Delay, Hub, TapCloser, WavStream,
     windows::{Device, Gain, LocalOutput, NowPlaying},
@@ -245,6 +245,12 @@ pub fn add_found(kept: &mut Vec<Speaker>, found: Vec<Speaker>) -> Vec<(String, S
         }
     }
     replaced
+}
+
+/// Where the speaker with this id is listed. The second HomePod of a pair is found as the pair.
+pub fn position(speakers: &[Speaker], id: &str) -> Option<usize> {
+    let itself = speakers.iter().position(|s| s.id == id);
+    itself.or_else(|| speakers.iter().position(|s| s.partner_id().as_deref() == Some(id)))
 }
 
 /// Moves the second HomePod of each pair in `reconnect`, the speakers to turn back on, to the pair.
@@ -497,6 +503,7 @@ pub fn connect(
     delay: Delay,
     airplay_volume: Option<u8>,
     password: Option<String>,
+    credentials: Option<Credentials>,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), ConnectError> {
     match kind {
@@ -506,7 +513,15 @@ pub fn connect(
             let tap = hub.tap_with(delay.clone());
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
+            let started = airtandem_airplay::Session::start(
+                &device,
+                tap,
+                airplay_volume,
+                &metadata,
+                password.as_deref(),
+                credentials.as_ref(),
+            );
+            match started {
                 Ok(session) => {
                     // A Sonos doesn't send its volume when it starts, but it can be asked over UPnP,
                     // where the scale is the same.
@@ -604,6 +619,18 @@ mod tests {
         // Found again as it is, it isn't restarted.
         assert!(add_found(&mut kept, vec![homepod("A", Some("B"))]).is_empty());
         assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn a_speaker_is_found_again_when_the_list_changes() {
+        let listed = [homepod("C", None), homepod("A", Some("B"))];
+        assert_eq!(position(&listed, "airplay:C"), Some(0));
+        assert_eq!(position(&listed, "airplay:A"), Some(1));
+        // Joined to its pair since.
+        assert_eq!(position(&listed, "airplay:B"), Some(1));
+        assert_eq!(position(&listed, "airplay:D"), None);
+        // Listed by itself, that's the one meant.
+        assert_eq!(position(&[homepod("A", Some("B")), homepod("B", None)], "airplay:B"), Some(1));
     }
 
     #[test]

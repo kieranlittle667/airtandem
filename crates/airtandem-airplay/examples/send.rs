@@ -44,7 +44,8 @@ fn main() {
     };
     let started = Instant::now();
     // The speaker keeps its own volume.
-    let session = Session::start(&device, hub.tap(0), None, &metadata, password.as_deref()).expect("couldn't start");
+    let session =
+        Session::start(&device, hub.tap(0), None, &metadata, password.as_deref(), None).expect("couldn't start");
     println!(
         "AirPlay {} started after {:.1} s, at the speaker's own volume",
         session.version,

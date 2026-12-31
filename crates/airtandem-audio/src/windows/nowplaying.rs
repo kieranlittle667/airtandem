@@ -19,7 +19,7 @@ use windows::{
     core::BOOL,
 };
 
-use super::{Com, sessions::process_name};
+use super::{Com, processes::process_name};
 
 /// The most cover art we pass on. Bigger images are left out.
 const MAX_ARTWORK: u32 = 2 * 1024 * 1024;
@@ -176,6 +176,22 @@ pub fn control(app: Option<&str>, command: MediaCommand) -> bool {
         }
     }
     press_media_key(command)
+}
+
+/// Whether [`pause`] can reach an app. Some only have a media session once they've played something.
+pub fn can_pause(app: &str) -> bool {
+    let _com = Com::init();
+    find_session(Some(&app.to_lowercase())).is_some()
+}
+
+/// Pauses an app through its media session, and says whether it's paused now. Unlike [`control`], this
+/// never presses the media key: that could start an app that's already paused, or reach another one.
+pub fn pause(app: &str) -> bool {
+    let _com = Com::init();
+    let Some(session) = find_session(Some(&app.to_lowercase())) else { return false };
+    let playing = session.GetPlaybackInfo().and_then(|info| info.PlaybackStatus()).map(|s| s == Status::Playing);
+    already_done(MediaCommand::Pause, playing.ok())
+        || session.TryPauseAsync().and_then(|operation| operation.join()).unwrap_or(false)
 }
 
 /// Whether the app is already doing as it's asked. An app may turn the request down then, and the

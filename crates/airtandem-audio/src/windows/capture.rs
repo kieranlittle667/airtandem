@@ -2,7 +2,7 @@
 //!
 //! Apps are captured with the process loopback API (Windows 10 build 20348 or later), which needs
 //! no driver: Windows hands over the sound an app and its child processes make, before it is
-//! mixed. The same API, told to leave this program out, captures everything else, so playing to
+//! mixed. See `parts` for the processes those start in turn. The same API, told to leave this program out, captures everything else, so playing to
 //! a local speaker never feeds back into the capture.
 
 use std::{
@@ -37,6 +37,7 @@ use windows_core::{Interface, implement};
 
 use super::{
     Com, HNS_PER_MS, describe, devices, float_format,
+    parts::Parts,
     silence::{Quiet, Silenced},
 };
 use crate::{format::CHANNELS, hub::Hub};
@@ -173,10 +174,12 @@ fn open(source: &Source) -> windows_core::Result<(IAudioClient, u32)> {
     Ok((client, flags))
 }
 
-fn run(
+/// Captures into the hub until told to stop, with the sound of any `parts` added.
+pub(super) fn run(
     source: &Source,
     hub: &Hub,
     quiet: Option<&Quiet>,
+    parts: Option<&Parts>,
     stop: &AtomicBool,
     heard: &Mutex<Instant>,
     started: &mpsc::Sender<Result<(), String>>,
@@ -261,11 +264,14 @@ fn run(
                 }
                 capture.ReleaseBuffer(frames).is_ok()
             };
-            if samples.iter().any(|sample| *sample != 0.0) {
-                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-            }
             if let Some(quiet) = quiet {
                 quiet.turn_up(&mut samples);
+            }
+            if let Some(parts) = parts {
+                parts.add_to(&mut samples);
+            }
+            if samples.iter().any(|sample| *sample != 0.0) {
+                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
             }
             hub.push(&samples);
             if !read {
@@ -294,7 +300,13 @@ impl Capture {
         let hearing = Arc::clone(&heard);
         let thread = thread::Builder::new()
             .name("capture".into())
-            .spawn(move || run(&source, &hub, quiet.as_deref(), &stopping, &hearing, &started))
+            .spawn(move || {
+                let parts = match source {
+                    Source::App { pid } => Parts::watch(pid, quiet.clone()),
+                    _ => None,
+                };
+                run(&source, &hub, quiet.as_deref(), parts.as_ref(), &stopping, &hearing, &started);
+            })
             .map_err(|e| e.to_string())?;
         match result.recv() {
             Ok(Ok(())) => Ok(Self { stop, thread: Some(thread), heard, _silenced: silenced }),
