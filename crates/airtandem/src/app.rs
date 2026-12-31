@@ -10,11 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use airtandem_airplay::remote::{Remote, RemoteCommand};
+use airtandem_airplay::{
+    Credentials, Pairing,
+    remote::{Remote, RemoteCommand},
+};
 use airtandem_audio::{
     Adjustments, Hub,
     effects::{BANDS, MAX_GAIN_DB},
-    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Source},
+    windows::{self as audio, Capture, Direction, MediaCommand, NowPlaying, Silencer, Source},
 };
 use wx_utils::{menu_label, post_to_ui, window_geometry};
 use wxdragon::prelude::*;
@@ -44,6 +47,8 @@ const ID_SOUND: i32 = 10_013;
 const ID_RECEIVE: i32 = 10_014;
 const ID_UPDATE: i32 = 10_015;
 const ID_UPDATE_AT_START: i32 = 10_016;
+const ID_SILENCE: i32 = 10_017;
+const ID_PAUSE: i32 = 10_018;
 
 const TICK_MS: i32 = 250;
 /// Where the volume slider starts for an AirPlay speaker whose volume isn't known yet.
@@ -53,6 +58,57 @@ const CHECK_TICKS: u32 = 20;
 const SEARCH_SECONDS: u64 = 4;
 /// Ticks between looks at what the source is playing.
 const TRACK_TICKS: u32 = 8;
+
+/// How long the app has to pause before AirTandem closes anyway.
+const PAUSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Pauses an app, and waits a moment for the sound it had already sent to play out.
+fn pause_app(name: &str) {
+    if audio::pause(name) {
+        thread::sleep(Duration::from_millis(250));
+    } else {
+        tracing::debug!(name, "the source couldn't be paused");
+    }
+}
+
+/// Something kept going until the source app has paused: the capture, so the app stays silent on this
+/// computer until then.
+struct Pausing<T> {
+    held: Arc<Mutex<Option<T>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl<T: Send + 'static> Pausing<T> {
+    /// Runs `pause` on a thread, then ends `held`. If there's no thread, `held` ends here.
+    fn start(held: T, pause: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let held = Arc::new(Mutex::new(Some(held)));
+        let (finished, done) = mpsc::channel();
+        let ending = Arc::clone(&held);
+        let started = thread::Builder::new().name("pause".into()).spawn(move || {
+            pause();
+            end(&ending);
+            let _ = finished.send(());
+        });
+        started.is_ok().then_some(Self { held, done })
+    }
+
+    /// Ends what's held now, without waiting for the app to pause. It has ended once this returns.
+    fn end(self) {
+        end(&self.held);
+    }
+
+    /// Gives the app up to `limit` to pause, then ends what's held either way.
+    fn wait(self, limit: Duration) {
+        let _ = self.done.recv_timeout(limit);
+        self.end();
+    }
+}
+
+/// Drops what's held while it's locked, so anyone else ending it waits until it has gone.
+fn end<T>(held: &Mutex<Option<T>>) {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(held.take());
+}
 
 /// Where to look for what's playing.
 #[derive(Clone)]
@@ -99,6 +155,12 @@ pub struct State {
     pub dir: PathBuf,
     hub: Arc<Hub>,
     capture: Option<Capture>,
+    /// The last capture, while the app is being paused.
+    pausing: Option<Pausing<Capture>>,
+    /// Whether any speaker has played since they were last all off.
+    played: bool,
+    /// Keeps the app being sent silent on this computer, if that's turned on.
+    silencer: Option<Silencer>,
     sources: Vec<SourceEntry>,
     speakers: Vec<Speaker>,
     /// How many times a network speaker has been turned on, to tell the attempts apart.
@@ -110,6 +172,8 @@ pub struct State {
     /// Whether `track` has been read and shown since the source was chosen.
     track_shown: bool,
     reading_track: bool,
+    /// Whether an Apple TV is being paired with.
+    pairing: bool,
     /// Takes play, pause and volume requests from AirPlay speakers.
     remote: Option<Remote>,
     /// The `Active-Remote` numbers of AirPlay speakers that are on, so the remote control server
@@ -169,6 +233,8 @@ fn menu_bar() -> MenuBar {
     let source = Menu::builder().build();
     source.append(ID_SOURCE, &menu_label("Choose source", "Ctrl+L"), "", ItemKind::Normal);
     source.append(ID_SOUND, &menu_label("Sound adjustments...", "Ctrl+E"), "", ItemKind::Normal);
+    source.append(ID_SILENCE, "Silence the source on this computer", "", ItemKind::Check);
+    source.append(ID_PAUSE, "Pause the source when the last speaker goes off", "", ItemKind::Check);
     let speakers = Menu::builder().build();
     speakers.append(ID_TOGGLE, &menu_label("Turn speaker on or off", "Ctrl+T"), "", ItemKind::Normal);
     speakers.append(ID_ALL_OFF, &menu_label("Turn all speakers off", "Ctrl+Shift+T"), "", ItemKind::Normal);
@@ -255,6 +321,9 @@ impl App {
                 dir,
                 hub,
                 capture: None,
+                pausing: None,
+                played: false,
+                silencer: None,
                 sources: Vec::new(),
                 speakers: Vec::new(),
                 attempts: 0,
@@ -263,6 +332,7 @@ impl App {
                 track: NowPlaying::default(),
                 track_shown: false,
                 reading_track: false,
+                pairing: false,
                 remote: None,
                 remotes: Arc::default(),
                 muted: HashMap::new(),
@@ -281,12 +351,15 @@ impl App {
             window_geometry::WindowGeometry { rect: saved.map(|[x, y, w, h]| Rect::new(x, y, w, h)), maximized },
         );
         app.frame.show(true);
+        app.start_silencer();
         app.refresh_sources();
         app.start_remote();
         app.start_tray();
         app.use_hotkeys(hotkeys_on, false);
         if let Some(bar) = app.frame.get_menu_bar() {
             bar.check_item(ID_RECONNECT, reconnect_on);
+            bar.check_item(ID_SILENCE, app.state.borrow().settings.silence_source);
+            bar.check_item(ID_PAUSE, app.state.borrow().settings.pause_source);
             if update::available() {
                 bar.check_item(ID_UPDATE_AT_START, !app.state.borrow().settings.updates_off);
             }
@@ -297,6 +370,14 @@ impl App {
         }
         app.list.set_focus();
         app
+    }
+
+    /// Starts what silences apps, which first puts back the volume of any left silent last time.
+    fn start_silencer(&self) {
+        match Silencer::start() {
+            Ok(silencer) => self.state.borrow_mut().silencer = Some(silencer),
+            Err(error) => tracing::warn!(%error, "couldn't start what silences the source"),
+        }
     }
 
     /// Starts listening for AirPlay speakers' play, pause and volume buttons.
@@ -483,12 +564,9 @@ impl App {
 
     /// A button pressed on an AirPlay speaker.
     fn remote_command(&self, command: RemoteCommand, remote: u32) {
-        let index = self
-            .state
-            .borrow()
-            .speakers
-            .iter()
-            .position(|s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remote == remote));
+        let index = self.state.borrow().speakers.iter().position(
+            |s| matches!(&s.state, Power::On(Link::AirPlay(session)) if session.active_remotes.contains(&remote)),
+        );
         let Some(index) = index else { return };
         let media = match command {
             RemoteCommand::PlayPause => MediaCommand::PlayPause,
@@ -664,6 +742,8 @@ impl App {
             }
             ID_SOURCE => self.source.set_focus(),
             ID_SOUND => self.sound_dialog(),
+            ID_SILENCE => self.toggle_silence(),
+            ID_PAUSE => self.toggle_pause(),
             ID_TOGGLE => self.toggle_selected(),
             ID_ALL_OFF => self.all_off(),
             ID_VOLUME_UP => self.nudge_volume(5),
@@ -838,7 +918,86 @@ impl App {
 
     // Sources.
 
+    /// Turns silencing the source on this computer on or off.
+    fn toggle_silence(&self) {
+        let on = {
+            let mut state = self.state.borrow_mut();
+            state.settings.silence_source = !state.settings.silence_source;
+            state.settings.silence_source
+        };
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_SILENCE, on);
+        }
+        self.save_settings();
+        self.restart_capture();
+        let is_app = matches!(self.track_source(), TrackSource::App { name, .. } if !audio::is_screen_reader(&name));
+        self.say(match (on, is_app) {
+            (false, _) => "The source will be heard on this computer.",
+            (true, true) => "The source will be silent on this computer while a speaker is on.",
+            (true, false) => {
+                "This source can't be silenced on this computer. Choose an app other than a screen reader."
+            }
+        });
+    }
+
+    /// Turns pausing the source when the last speaker goes off on or off.
+    fn toggle_pause(&self) {
+        let on = {
+            let mut state = self.state.borrow_mut();
+            state.settings.pause_source = !state.settings.pause_source;
+            state.settings.pause_source
+        };
+        if let Some(bar) = self.frame.get_menu_bar() {
+            bar.check_item(ID_PAUSE, on);
+        }
+        self.save_settings();
+        if !on {
+            self.say("The source app will keep playing when the last speaker goes off.");
+            return;
+        }
+        let TrackSource::App { name, .. } = self.track_source() else {
+            self.say("Pausing is on, but only apps can be paused. Choose an app as the source.");
+            return;
+        };
+        // Asking Windows can take a moment, so it's done on a worker thread.
+        let source = self.state.borrow().settings.source.clone();
+        let _ = thread::Builder::new().name("can pause".into()).spawn(move || {
+            let can_pause = audio::can_pause(&name);
+            post_to_ui(move || with_app(|app| app.pause_checked(&source, can_pause)));
+        });
+    }
+
+    /// Says whether the source can be paused, unless the source or the setting has changed since.
+    fn pause_checked(&self, source: &str, can_pause: bool) {
+        let current = {
+            let state = self.state.borrow();
+            state.settings.pause_source && state.settings.source == source
+        };
+        if current {
+            self.say(if can_pause {
+                "The source app will be paused when the last speaker goes off."
+            } else {
+                "Pausing is on, but this app isn't in the Windows media controls. It may be once it plays."
+            });
+        }
+    }
+
+    /// The app to pause once no speaker is on, if that's turned on.
+    fn app_to_pause(&self) -> Option<String> {
+        if !self.state.borrow().settings.pause_source {
+            return None;
+        }
+        match self.track_source() {
+            TrackSource::App { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
     fn refresh_sources(&self) {
+        // An app opened since may still have its volume turned down from before.
+        if let Some(silencer) = &self.state.borrow().silencer {
+            silencer.tidy();
+        }
         let mut entries =
             vec![SourceEntry { key: "system".into(), label: "All system audio".into(), source: Source::System }];
         match audio::apps() {
@@ -937,7 +1096,20 @@ impl App {
             return false;
         };
         let hub = Arc::clone(&self.state.borrow().hub);
-        match Capture::start(source, hub) {
+        let silenced = match self.track_source() {
+            TrackSource::App { name, pid } if !audio::is_screen_reader(&name) => {
+                let state = self.state.borrow();
+                state.silencer.as_ref().filter(|_| state.settings.silence_source).map(|s| s.silence(pid))
+            }
+            _ => None,
+        };
+        // The last capture may still be waiting for the app to pause, and two would both fill the hub.
+        // It ends after the app is silenced again, so the app isn't heard in between.
+        let pausing = self.state.borrow_mut().pausing.take();
+        if let Some(pausing) = pausing {
+            pausing.end();
+        }
+        match Capture::start_silenced(source, hub, silenced) {
             Ok(capture) => {
                 self.state.borrow_mut().capture = Some(capture);
                 true
@@ -960,11 +1132,36 @@ impl App {
         }
     }
 
+    /// Stops capturing if a speaker that couldn't start was the last one. The app is only paused if
+    /// another speaker had been playing it, and went off while this one was connecting.
     fn stop_capture_if_idle(&self) {
-        let idle = !self.state.borrow().speakers.iter().any(Speaker::is_on);
-        if idle {
+        if self.state.borrow().speakers.iter().any(Speaker::is_on) {
+            return;
+        }
+        if self.state.borrow().played {
+            self.speakers_ended();
+        } else {
             let capture = self.state.borrow_mut().capture.take();
             drop(capture);
+        }
+    }
+
+    /// Stops capturing if a speaker that was on was the last one, pausing the app first if that's
+    /// turned on. The app stays silent on this computer until it has paused.
+    fn speakers_ended(&self) {
+        if self.state.borrow().speakers.iter().any(Speaker::is_on) {
+            return;
+        }
+        self.state.borrow_mut().played = false;
+        self.pause_and_stop();
+    }
+
+    /// Stops capturing, once the app has paused if that's turned on.
+    fn pause_and_stop(&self) {
+        let Some(capture) = self.state.borrow_mut().capture.take() else { return };
+        if let Some(app) = self.app_to_pause() {
+            let pausing = Pausing::start(capture, move || pause_app(&app));
+            self.state.borrow_mut().pausing = pausing;
         }
     }
 
@@ -1004,8 +1201,11 @@ impl App {
     /// Takes in the speakers a search found: this computer's devices, or the network's.
     fn found(&self, network: Option<Vec<Kind>>, local: Vec<audio::Device>) {
         let finished = network.is_some();
-        let count = {
-            let mut state = self.state.borrow_mut();
+        // Read before the speakers change, as the list only knows which row is selected.
+        let selected = self.selected_id();
+        let (count, replaced) = {
+            let mut guard = self.state.borrow_mut();
+            let state = &mut *guard;
             let is_local = |s: &Speaker| s.kind.is_local();
             let fresh: Vec<Speaker> = match network {
                 Some(network) => network.into_iter().map(Speaker::new).collect(),
@@ -1017,25 +1217,52 @@ impl App {
                 .into_iter()
                 .filter(|s| s.is_on() || is_local(s) == finished)
                 .collect();
-            for speaker in fresh {
-                if !kept.iter().any(|k| k.id == speaker.id) {
-                    kept.push(speaker);
+            let replaced = speakers::add_found(&mut kept, fresh);
+            for (_, half) in &replaced {
+                if let Some(volume) = state.muted.remove(&half.id) {
+                    state.settings.speaker_mut(&half.id).airplay_volume = Some(volume);
                 }
             }
+            speakers::reconnect_as_pairs(&kept, &mut state.reconnect);
             kept.sort_by(|a, b| is_local(b).cmp(&is_local(a)).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
             state.speakers = kept;
             if finished {
                 state.searching = false;
             }
-            state.speakers.len()
+            (state.speakers.len(), replaced)
         };
-        self.refresh_rows();
+        self.refresh_rows(selected.as_deref());
+        self.restart_as_pairs(replaced);
         self.reconnect_found();
         if finished {
             let noun = if count == 1 { "speaker" } else { "speakers" };
             self.say(&format!("Found {count} {noun}."));
         } else {
             self.frame.set_status_text("Searching for network speakers", 0);
+        }
+    }
+
+    /// Turns on the pair of each HomePod that was on by itself, once that one has stopped.
+    fn restart_as_pairs(&self, replaced: Vec<(String, Speaker)>) {
+        let mut pairs: HashMap<String, Vec<Link>> = HashMap::new();
+        for (pair, half) in replaced {
+            let links = pairs.entry(pair).or_default();
+            if let Power::On(link) = half.state {
+                links.push(link);
+            }
+        }
+        for (pair, links) in pairs {
+            let _ = thread::Builder::new().name("pair".into()).spawn(move || {
+                links.into_iter().for_each(Link::stop);
+                post_to_ui(move || {
+                    with_app(|app| {
+                        let index = app.index_of(&pair).filter(|i| !app.state.borrow().speakers[*i].is_on());
+                        if let Some(index) = index {
+                            app.turn_on(index);
+                        }
+                    });
+                });
+            });
         }
     }
 
@@ -1089,15 +1316,16 @@ impl App {
     fn row(&self, index: usize) -> Option<String> {
         let state = self.state.borrow();
         let speaker = state.speakers.get(index)?;
-        Some(speaker.row(&state.settings.speaker(&speaker.id)))
+        let has_password = state.settings.passwords.contains_key(&speaker.id);
+        Some(speaker.row(&state.settings.speaker(&speaker.id), has_password))
     }
 
-    fn refresh_rows(&self) {
-        let selected_id = self.selected_id();
+    /// Rewrites the whole list, then selects the speaker that was selected before, if it's still there.
+    fn refresh_rows(&self, selected: Option<&str>) {
         let rows: Vec<String> = (0..self.state.borrow().speakers.len()).filter_map(|i| self.row(i)).collect();
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
         self.list.set_items(&refs);
-        let index = selected_id.and_then(|id| self.index_of(&id)).unwrap_or(0);
+        let index = selected.and_then(|id| speakers::position(&self.state.borrow().speakers, id)).unwrap_or(0);
         if !rows.is_empty() {
             self.list.set_selection(index as u32, true);
         }
@@ -1176,7 +1404,11 @@ impl App {
         match kind {
             Kind::Local(device) => match speakers::connect_local(&device, &hub, saved.volume, delay) {
                 Ok(link) => {
-                    self.state.borrow_mut().speakers[index].state = Power::On(link);
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.speakers[index].state = Power::On(link);
+                        state.played = true;
+                    }
                     self.refresh_row(index);
                     self.say(&format!("{name} on."));
                 }
@@ -1195,9 +1427,10 @@ impl App {
                 };
                 self.refresh_row(index);
                 self.say(&format!("Connecting to {name}."));
-                let (password, known) = {
+                let (password, credentials, known) = {
                     let state = self.state.borrow();
-                    (state.settings.passwords.get(&id).cloned(), state.track.clone())
+                    let credentials = state.settings.pairings.get(&id).and_then(|saved| saved.parse().ok());
+                    (state.settings.passwords.get(&id).cloned(), credentials, state.track.clone())
                 };
                 let source = self.track_source();
                 let started = thread::Builder::new().name("connect".into()).spawn(move || {
@@ -1206,7 +1439,8 @@ impl App {
                     let artwork = kind.shows_artwork();
                     let known_enough = known != NowPlaying::default() && (known.artwork.is_some() || !artwork);
                     let track = if known_enough { known } else { source.read(true) };
-                    let result = speakers::connect(kind, hub, delay, saved.airplay_volume, password, &track);
+                    let result =
+                        speakers::connect(kind, hub, delay, saved.airplay_volume, password, credentials, &track);
                     post_to_ui(move || with_app(|app| app.connected(&id, attempt, result, &track)));
                 });
                 if started.is_err() {
@@ -1237,11 +1471,14 @@ impl App {
                     // The track may have changed while it was connecting.
                     if state.track != NowPlaying::default() && !state.track.same_track(sent) {
                         link.set_track(&state.track);
+                    } else if let Some(playing) = state.track.playing.filter(|p| sent.playing != Some(*p)) {
+                        link.set_playing(playing);
                     }
                     let speaker = &mut state.speakers[index];
                     speaker.state = Power::On(link);
                     speaker.volume = volume;
                     speaker.pending_volume = None;
+                    state.played = true;
                 }
                 self.refresh_row(index);
                 self.show_volume(index);
@@ -1252,7 +1489,10 @@ impl App {
                 self.stop_capture_if_idle();
                 match error {
                     ConnectError::Password => self.ask_password(index, &name),
-                    ConnectError::Refused { mac, owner_only } => self.alert(&refused_message(&name, mac, owner_only)),
+                    ConnectError::Refused { apple_tv: true, owner_only: false, .. } => self.pair(id, &name, false),
+                    ConnectError::Refused { mac, owner_only, .. } => {
+                        self.alert(&refused_message(&name, mac, owner_only));
+                    }
                     ConnectError::Failed(error) => self.say(&format!("Couldn't connect to {name}: {error}")),
                 }
             }
@@ -1282,6 +1522,72 @@ impl App {
         }
     }
 
+    /// Has an Apple TV show a code, to pair with it. `again` is whether the last code was wrong.
+    fn pair(&self, id: &str, name: &str, again: bool) {
+        let device = self.index_of(id).and_then(|index| match &self.state.borrow().speakers[index].kind {
+            Kind::AirPlay { device, .. } => Some(device.clone()),
+            _ => None,
+        });
+        let Some(device) = device else { return };
+        // One at a time, as each needs an answer.
+        if std::mem::replace(&mut self.state.borrow_mut().pairing, true) {
+            self.say(&format!("{name} needs a code. Turn it on again to pair with it."));
+            return;
+        }
+        self.say(&format!("Asking {name} for a code."));
+        let (id, name) = (id.to_owned(), name.to_owned());
+        let started = thread::Builder::new().name("pair".into()).spawn(move || {
+            let result = Pairing::start(&device);
+            post_to_ui(move || with_app(|app| app.ask_code(id, name, again, result)));
+        });
+        if started.is_err() {
+            self.state.borrow_mut().pairing = false;
+        }
+    }
+
+    /// Asks for the code an Apple TV is showing, then pairs with it.
+    fn ask_code(&self, id: String, name: String, again: bool, result: Result<Pairing, airtandem_airplay::Error>) {
+        let pairing = match result {
+            Ok(pairing) => pairing,
+            Err(error) => return self.paired(&id, &name, Err(error)),
+        };
+        let message = code_message(&name, again);
+        let dialog = TextEntryDialog::builder(&self.frame, &message, "Pair with Apple TV").build();
+        let answer = if dialog.show_modal() == ID_OK { dialog.get_value() } else { None };
+        let code: String = answer.unwrap_or_default().split_whitespace().collect();
+        if code.is_empty() {
+            self.state.borrow_mut().pairing = false;
+            self.say(&format!("{name} off."));
+            return;
+        }
+        self.say(&format!("Pairing with {name}."));
+        let started = thread::Builder::new().name("pair".into()).spawn(move || {
+            let result = pairing.finish(&code);
+            post_to_ui(move || with_app(|app| app.paired(&id, &name, result)));
+        });
+        if started.is_err() {
+            self.state.borrow_mut().pairing = false;
+        }
+    }
+
+    /// Remembers an Apple TV that's been paired with and turns it on, or says what went wrong.
+    fn paired(&self, id: &str, name: &str, result: Result<Credentials, airtandem_airplay::Error>) {
+        self.state.borrow_mut().pairing = false;
+        tracing::debug!(name, error = ?result.as_ref().err(), "pairing ended");
+        match result {
+            Ok(credentials) => {
+                self.state.borrow_mut().settings.pairings.insert(id.to_owned(), credentials.to_string());
+                self.save_settings();
+                // It may have been turned on some other way in the meantime.
+                if let Some(index) = self.index_of(id).filter(|i| !self.state.borrow().speakers[*i].is_on()) {
+                    self.turn_on(index);
+                }
+            }
+            Err(airtandem_airplay::Error::WrongCode) => self.pair(id, name, true),
+            Err(error) => self.alert(&format!("Couldn't pair with {name}: {error}.")),
+        }
+    }
+
     /// Marks a speaker as off and returns what it was doing. Its own volume is forgotten, as it can
     /// change before it's next on, and one muted from its buttons goes back to how loud it was.
     fn power_off(&self, index: usize) -> Power {
@@ -1306,7 +1612,7 @@ impl App {
         if let Power::On(link) = self.power_off(index) {
             speakers::stop_in_background(link);
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say(&format!("{name} off."));
     }
 
@@ -1324,7 +1630,7 @@ impl App {
                 speakers::stop_in_background(link);
             }
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say("All speakers off.");
     }
 
@@ -1417,9 +1723,11 @@ impl App {
                 .speakers
                 .iter()
                 .filter_map(|s| match &s.state {
-                    Power::On(Link::AirPlay(session)) => Some(session.active_remote),
+                    Power::On(Link::AirPlay(session)) => Some(&session.active_remotes),
                     _ => None,
                 })
+                .flatten()
+                .copied()
                 .collect();
             *state.remotes.lock().unwrap_or_else(PoisonError::into_inner) = on;
         }
@@ -1551,7 +1859,7 @@ impl App {
             Power::On(link @ (Link::AirPlay(_) | Link::Cast(_))) => speakers::stop_in_background(link),
             other => drop(other),
         }
-        self.stop_capture_if_idle();
+        self.speakers_ended();
         self.say(&format!("{name} stopped playing, so it's off."));
     }
 
@@ -1598,6 +1906,14 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.reading_track = false;
             let changed = !track.same_track(&state.track) || !state.track_shown;
+            if !changed && track.playing != state.track.playing {
+                state.track.playing = track.playing;
+                for speaker in &state.speakers {
+                    if let (Power::On(link), Some(playing)) = (&speaker.state, track.playing) {
+                        link.set_playing(playing);
+                    }
+                }
+            }
             if changed {
                 state.track = track.clone();
                 state.track_shown = true;
@@ -1639,6 +1955,12 @@ impl App {
             tray.remove_icon();
             tray.destroy();
         }
+        self.pause_and_stop();
+        // The last speaker may also have gone off just before, with the app still being paused.
+        let pausing = self.state.borrow_mut().pausing.take();
+        if let Some(pausing) = pausing {
+            pausing.wait(PAUSE_WAIT);
+        }
         let geometry = window_geometry::capture(&self.frame);
         let links: Vec<Link> = {
             let mut state = self.state.borrow_mut();
@@ -1658,6 +1980,8 @@ impl App {
             on.dedup();
             state.settings.reconnect = on;
             state.capture = None;
+            // Waits until every volume is put back.
+            state.silencer = None;
             std::mem::take(&mut state.speakers)
                 .into_iter()
                 .filter_map(|s| match s.state {
@@ -1729,6 +2053,15 @@ fn tray_icon() -> Option<Bitmap> {
     Bitmap::from_rgba(&pixels, SIZE, SIZE)
 }
 
+/// What to ask someone whose Apple TV is showing a code.
+fn code_message(name: &str, again: bool) -> String {
+    if again {
+        format!("That code wasn't right, so {name} is showing a new one. Enter the new code.")
+    } else {
+        format!("{name} only accepts devices it has paired with. Enter the code shown on the TV.")
+    }
+}
+
 /// What to tell someone whose AirPlay speaker won't let AirTandem play, and which setting to
 /// change.
 fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
@@ -1743,17 +2076,82 @@ fn refused_message(name: &str, mac: bool, owner_only: bool) -> String {
         "On the Mac, open System Settings, choose General, then AirDrop & Handoff, and set \"Allow AirPlay for\" \
          to \"Anyone on the Same Network\" or \"Everyone\"."
     } else {
-        "In the speaker's AirPlay settings, allow anyone on the same network to play. On an Apple TV, this is \
-         Allow Access in Settings, AirPlay and HomeKit."
+        "In the speaker's AirPlay settings, allow anyone on the same network to play."
     };
     format!("{why}\n\n{fix} Then turn {name} on again.")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
 
-    use super::{Kind, Source, SourceEntry, Speaker, audio, source_index, source_refresh};
+    use super::{Kind, Pausing, Source, SourceEntry, Speaker, audio, refused_message, source_index, source_refresh};
+
+    #[test]
+    fn a_speaker_that_refuses_is_explained() {
+        assert!(refused_message("Studio", true, true).contains("Allow AirPlay for"));
+        assert!(refused_message("Kitchen", false, false).ends_with("Then turn Kitchen on again."));
+    }
+
+    /// Stands in for a capture, which takes a moment to end.
+    struct Slow(Arc<AtomicBool>);
+
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            thread::sleep(Duration::from_millis(50));
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn a_capture_kept_for_a_pause_can_be_ended_early() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (release, pause) = mpsc::channel::<()>();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = pause.recv();
+        })
+        .unwrap();
+        assert!(!ended.load(Ordering::Acquire));
+        // The app is still being paused, but the capture has gone by the time this returns.
+        pausing.end();
+        assert!(ended.load(Ordering::Acquire));
+        drop(release);
+    }
+
+    #[test]
+    fn a_capture_already_ending_is_waited_for() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let (paused, wait) = mpsc::channel();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = paused.send(());
+        })
+        .unwrap();
+        wait.recv().unwrap();
+        pausing.end();
+        assert!(ended.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_capture_is_kept_until_the_app_has_paused() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        let (report, early) = mpsc::channel();
+        let pausing = Pausing::start(Slow(Arc::clone(&ended)), move || {
+            let _ = report.send(seen.load(Ordering::Acquire));
+        })
+        .unwrap();
+        pausing.wait(Duration::from_secs(5));
+        assert!(!early.recv().unwrap());
+        assert!(ended.load(Ordering::Acquire));
+    }
 
     fn entry(key: &str, source: Source) -> SourceEntry {
         SourceEntry { key: key.into(), label: key.into(), source }

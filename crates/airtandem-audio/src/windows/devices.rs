@@ -55,7 +55,7 @@ pub(crate) fn device(id: Option<&str>, direction: Direction) -> windows_core::Re
     }
 }
 
-fn take_string(text: windows_core::PWSTR) -> String {
+pub(crate) fn take_string(text: windows_core::PWSTR) -> String {
     // SAFETY: the string was allocated by COM for us; it is read once and freed.
     unsafe {
         let value = text.to_string().unwrap_or_default();

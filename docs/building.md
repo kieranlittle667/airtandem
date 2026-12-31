@@ -88,6 +88,6 @@ To test a specific AirPlay version, set `$env:AIRTANDEM_AIRPLAY_VERSION` to `'1'
 - [airtandem](../crates/airtandem) contains the window, keyboard shortcuts, settings and help.
 - [airtandem-audio](../crates/airtandem-audio) captures and plays audio with WASAPI, applies effects and distributes samples to speakers.
 - [airtandem-upnp](../crates/airtandem-upnp) discovers and controls UPnP/DLNA devices, serves audio and implements the receiver.
-- [airtandem-airplay](../crates/airtandem-airplay) handles AirPlay 1, AirPlay 2 transient pairing and remote control.
+- [airtandem-airplay](../crates/airtandem-airplay) handles AirPlay 1, AirPlay 2 pairing and remote control.
 - [airtandem-cast](../crates/airtandem-cast) handles Google Cast sessions.
 - [airtandem-mdns](../crates/airtandem-mdns) discovers AirPlay and Cast devices.

@@ -2,7 +2,7 @@
 //!
 //! Apps are captured with the process loopback API (Windows 10 build 20348 or later), which needs
 //! no driver: Windows hands over the sound an app and its child processes make, before it is
-//! mixed. The same API, told to leave this program out, captures everything else, so playing to
+//! mixed. See `parts` for the processes those start in turn. The same API, told to leave this program out, captures everything else, so playing to
 //! a local speaker never feeds back into the capture.
 
 use std::{
@@ -34,7 +34,11 @@ use windows::Win32::{
 };
 use windows_core::{Interface, implement};
 
-use super::{Com, HNS_PER_MS, describe, devices, float_format};
+use super::{
+    Com, HNS_PER_MS, describe, devices, float_format,
+    parts::Parts,
+    silence::{Quiet, Silenced},
+};
 use crate::{format::CHANNELS, hub::Hub};
 
 /// Where the audio comes from.
@@ -52,6 +56,8 @@ pub enum Source {
 pub struct Capture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Lets the app be heard on this computer again once the capture has ended.
+    _silenced: Option<Silenced>,
 }
 
 /// An owned event handle.
@@ -160,7 +166,15 @@ fn open(source: &Source) -> windows_core::Result<(IAudioClient, u32)> {
     Ok((client, flags))
 }
 
-fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Result<(), String>>) {
+/// Captures into the hub until told to stop, with the sound of any `parts` added.
+pub(super) fn run(
+    source: &Source,
+    hub: &Hub,
+    quiet: Option<&Quiet>,
+    parts: Option<&Parts>,
+    stop: &AtomicBool,
+    started: &mpsc::Sender<Result<(), String>>,
+) {
     let _com = Com::init();
     let setup = || -> windows_core::Result<(IAudioClient, IAudioCaptureClient, Event)> {
         let (client, _) = open(source)?;
@@ -217,6 +231,12 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
                 }
                 capture.ReleaseBuffer(frames).is_ok()
             };
+            if let Some(quiet) = quiet {
+                quiet.turn_up(&mut samples);
+            }
+            if let Some(parts) = parts {
+                parts.add_to(&mut samples);
+            }
             hub.push(&samples);
             if !read {
                 tracing::warn!("the source stopped giving audio");
@@ -231,15 +251,27 @@ fn run(source: &Source, hub: &Hub, stop: &AtomicBool, started: &mpsc::Sender<Res
 impl Capture {
     /// Starts capturing, and returns once the capture is running or has failed.
     pub fn start(source: Source, hub: Arc<Hub>) -> Result<Self, String> {
+        Self::start_silenced(source, hub, None)
+    }
+
+    /// As [`Capture::start`], for an app that's kept silent on this computer until the capture ends.
+    pub fn start_silenced(source: Source, hub: Arc<Hub>, silenced: Option<Silenced>) -> Result<Self, String> {
+        let quiet = silenced.as_ref().map(Silenced::quiet);
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("capture".into())
-            .spawn(move || run(&source, &hub, &stopping, &started))
+            .spawn(move || {
+                let parts = match source {
+                    Source::App { pid } => Parts::watch(pid, quiet.clone()),
+                    _ => None,
+                };
+                run(&source, &hub, quiet.as_deref(), parts.as_ref(), &stopping, &started);
+            })
             .map_err(|e| e.to_string())?;
         match result.recv() {
-            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { stop, thread: Some(thread), _silenced: silenced }),
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)

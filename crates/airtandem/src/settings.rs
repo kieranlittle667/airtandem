@@ -31,11 +31,21 @@ impl Default for SpeakerSettings {
 pub struct Settings {
     /// The chosen source: `system`, `app:<program name>` or `input:<device id>`.
     pub source: String,
+    /// Whether an app being sent is silent on this computer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silence_source: bool,
+    /// Whether the app being sent is paused when the last speaker goes off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pause_source: bool,
     /// By speaker id.
     pub speakers: BTreeMap<String, SpeakerSettings>,
     /// AirPlay passwords, by speaker id. Saved encrypted for this Windows account.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "crate::protect::passwords")]
     pub passwords: BTreeMap<String, String>,
+    /// What lets AirTandem play to AirPlay speakers it has paired with, by speaker id. Saved
+    /// encrypted too.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "crate::protect::passwords")]
+    pub pairings: BTreeMap<String, String>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
     /// Whether the system-wide shortcuts are turned off.
@@ -119,6 +129,7 @@ mod tests {
         let mut settings = Settings { source: "app:Spotify".into(), ..Settings::default() };
         settings.speaker_mut("uuid:abc").delay_ms = 250;
         settings.passwords.insert("AA:BB".into(), "secret".into());
+        settings.pairings.insert("CC:DD".into(), "secret keys".into());
         settings.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), settings);
         #[cfg(windows)]

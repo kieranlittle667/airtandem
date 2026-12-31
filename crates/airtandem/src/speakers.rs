@@ -3,12 +3,13 @@
 //! Everything that talks to the network runs on a worker thread; these functions block.
 
 use std::{
+    collections::HashSet,
     net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use airtandem_airplay::AirPlayDevice;
+use airtandem_airplay::{AirPlayDevice, Credentials};
 use airtandem_audio::{
     Delay, Hub, TapCloser, WavStream,
     windows::{Device, Gain, LocalOutput, NowPlaying},
@@ -40,6 +41,7 @@ impl Kind {
     fn describe(&self) -> &'static str {
         match self {
             Self::Upnp(_) => "UPnP",
+            Self::AirPlay { device, .. } if device.partner.is_some() => "AirPlay stereo pair",
             Self::AirPlay { .. } => "AirPlay",
             Self::Cast(_) => "Google Cast",
             Self::Local(_) => "this computer",
@@ -93,7 +95,7 @@ impl Speaker {
     pub fn new(kind: Kind) -> Self {
         let (id, name) = match &kind {
             Kind::Upnp(renderer) => (format!("upnp:{}", renderer.id), renderer.name.clone()),
-            Kind::AirPlay { device, .. } => (format!("airplay:{}", device.id), device.name.clone()),
+            Kind::AirPlay { device, .. } => (airplay_id(device), device.name.clone()),
             Kind::Cast(device) => (format!("cast:{}", device.id), device.name.clone()),
             Kind::Local(device) => (format!("local:{}", device.id), device.name.clone()),
         };
@@ -125,6 +127,14 @@ impl Speaker {
 
     pub fn is_on(&self) -> bool {
         !matches!(self.state, State::Off)
+    }
+
+    /// The id the second HomePod of a stereo pair has when it's listed by itself.
+    pub fn partner_id(&self) -> Option<String> {
+        match &self.kind {
+            Kind::AirPlay { device, .. } => device.partner.as_ref().map(|partner| airplay_id(partner)),
+            _ => None,
+        }
     }
 
     /// Whether what's playing includes cover art worth reading for this speaker.
@@ -162,19 +172,38 @@ impl Speaker {
         self.volume = (!same).then_some(volume);
     }
 
-    /// The row the speaker list shows.
-    pub fn row(&self, saved: &SpeakerSettings) -> String {
+    /// The row the speaker list shows. `has_password` is whether a password is saved for it.
+    pub fn row(&self, saved: &SpeakerSettings, has_password: bool) -> String {
         let place = match (&self.kind, &self.state) {
             // Say so when AirPlay didn't work and UPnP did instead.
             (Kind::AirPlay { .. }, State::On(Link::Upnp(_))) => "UPnP",
             (kind, _) => kind.describe(),
         };
         match (&self.state, self.shown_volume(saved)) {
-            (State::Off, _) => format!("{}, {place}, off", self.name),
+            (State::Off, _) => {
+                let limit = match &self.kind {
+                    Kind::AirPlay { device, .. } => limit(device.owner_only, device.needs_password, has_password),
+                    _ => "",
+                };
+                format!("{}, {place}, off{limit}", self.name)
+            }
             (State::Connecting(_), _) => format!("{}, {place}, connecting", self.name),
             (State::On(_), Some(volume)) => format!("{}, {place}, on, volume {volume}", self.name),
-            (State::On(_), None) => format!("{}, {place}, on", self.name),
+            // It hasn't said how loud it is, and many never do, so one has to be set here.
+            (State::On(_), None) if self.uses_airplay() => format!("{}, {place}, on, volume not set", self.name),
+            (State::On(_), None) => format!("{}, {place}, on, volume unknown", self.name),
         }
+    }
+}
+
+/// What the row of an AirPlay speaker that's off says about who can play to it.
+fn limit(owner_only: bool, needs_password: bool, has_password: bool) -> &'static str {
+    match (owner_only, has_password, needs_password) {
+        // A password doesn't help with this.
+        (true, ..) => ", same Apple Account only",
+        (_, true, _) => ", password saved",
+        (_, _, true) => ", password protected",
+        _ => "",
     }
 }
 
@@ -195,6 +224,43 @@ pub fn merge(renderers: Vec<Renderer>, airplay: Vec<AirPlayDevice>, cast: Vec<Ca
     kinds.extend(renderers.into_iter().flatten().map(|r| Kind::Upnp(Box::new(r))));
     kinds.extend(cast.into_iter().map(|d| Kind::Cast(Box::new(d))));
     kinds
+}
+
+fn airplay_id(device: &AirPlayDevice) -> String {
+    format!("airplay:{}", device.id)
+}
+
+/// Adds the speakers a search found to those kept from before. A search can miss that two HomePods
+/// are a pair, so one kept by itself gives way to its pair, and one that's half of a pair that's
+/// kept isn't listed again. Returns the speakers that gave way, each with its pair's id.
+pub fn add_found(kept: &mut Vec<Speaker>, found: Vec<Speaker>) -> Vec<(String, Speaker)> {
+    let mut replaced = Vec::new();
+    for speaker in found {
+        if let Some(partner) = speaker.partner_id() {
+            let is_half = |k: &mut Speaker| k.partner_id().is_none() && (k.id == speaker.id || k.id == partner);
+            replaced.extend(kept.extract_if(.., is_half).map(|half| (speaker.id.clone(), half)));
+        }
+        if !kept.iter().any(|k| k.id == speaker.id || k.partner_id().as_ref() == Some(&speaker.id)) {
+            kept.push(speaker);
+        }
+    }
+    replaced
+}
+
+/// Where the speaker with this id is listed. The second HomePod of a pair is found as the pair.
+pub fn position(speakers: &[Speaker], id: &str) -> Option<usize> {
+    let itself = speakers.iter().position(|s| s.id == id);
+    itself.or_else(|| speakers.iter().position(|s| s.partner_id().as_deref() == Some(id)))
+}
+
+/// Moves the second HomePod of each pair in `reconnect`, the speakers to turn back on, to the pair.
+/// It isn't listed by itself any more, so it would otherwise wait there for good.
+pub fn reconnect_as_pairs(speakers: &[Speaker], reconnect: &mut HashSet<String>) {
+    for speaker in speakers {
+        if speaker.partner_id().is_some_and(|partner| reconnect.remove(&partner)) && !speaker.is_on() {
+            reconnect.insert(speaker.id.clone());
+        }
+    }
 }
 
 pub enum Link {
@@ -219,6 +285,13 @@ impl Link {
     pub fn set_track(&self, track: &NowPlaying) {
         if let Self::AirPlay(session) = self {
             session.set_metadata(airplay_metadata(track));
+        }
+    }
+
+    /// Passes on that the track was paused or resumed, to speakers with a use for it.
+    pub fn set_playing(&self, playing: bool) {
+        if let Self::AirPlay(session) = self {
+            session.set_playing(playing);
         }
     }
 }
@@ -352,6 +425,7 @@ fn airplay_metadata(track: &NowPlaying) -> airtandem_airplay::Metadata {
         artist: track.artist.clone(),
         album: track.album.clone(),
         artwork: track.artwork.clone(),
+        playing: track.playing,
     }
 }
 
@@ -416,6 +490,7 @@ pub enum ConnectError {
     /// it only takes it from devices signed in to its owner's account.
     Refused {
         mac: bool,
+        apple_tv: bool,
         owner_only: bool,
     },
     Failed(String),
@@ -429,6 +504,7 @@ pub fn connect(
     delay: Delay,
     airplay_volume: Option<u8>,
     password: Option<String>,
+    credentials: Option<Credentials>,
     track: &NowPlaying,
 ) -> Result<(Link, Option<u8>), ConnectError> {
     match kind {
@@ -438,8 +514,23 @@ pub fn connect(
             let tap = hub.tap_with(delay.clone());
             let closer = tap.closer();
             let metadata = airplay_metadata(track);
-            match airtandem_airplay::Session::start(&device, tap, airplay_volume, &metadata, password.as_deref()) {
-                Ok(session) => Ok((Link::AirPlay(Box::new(session)), None)),
+            let started = airtandem_airplay::Session::start(
+                &device,
+                tap,
+                airplay_volume,
+                &metadata,
+                password.as_deref(),
+                credentials.as_ref(),
+            );
+            match started {
+                Ok(session) => {
+                    // A Sonos doesn't send its volume when it starts, but it can be asked over UPnP,
+                    // where the scale is the same.
+                    let ask = device.sonos && airplay_volume.is_none();
+                    let volume = fallback.filter(|_| ask).and_then(|renderer| renderer.volume());
+                    tracing::debug!(speaker = %device.name, ask, ?volume, "volume when it was turned on");
+                    Ok((Link::AirPlay(Box::new(session)), volume))
+                }
                 Err(airtandem_airplay::Error::PasswordNeeded) => Err(ConnectError::Password),
                 Err(error) => {
                     closer.close();
@@ -448,7 +539,11 @@ pub fn connect(
                         airtandem_airplay::Error::OwnerOnly => Some(true),
                         _ => None,
                     }
-                    .map(|owner_only| ConnectError::Refused { mac: device.is_mac(), owner_only });
+                    .map(|owner_only| ConnectError::Refused {
+                        mac: device.is_mac(),
+                        apple_tv: device.is_apple_tv(),
+                        owner_only,
+                    });
                     let failed = |reason: String| refused.unwrap_or(ConnectError::Failed(reason));
                     let Some(renderer) = fallback else { return Err(failed(error.to_string())) };
                     tracing::info!(%error, speaker = %device.name, "AirPlay failed, so trying UPnP");
@@ -474,6 +569,105 @@ mod tests {
 
     use super::*;
 
+    /// A HomePod by itself, or with its partner.
+    fn homepod(id: &str, partner: Option<&str>) -> Speaker {
+        let device = |id: &str, partner| AirPlayDevice {
+            name: "Office".into(),
+            id: id.into(),
+            model: "AudioAccessory5,1".into(),
+            address: std::net::Ipv4Addr::LOCALHOST,
+            port: 7000,
+            needs_password: false,
+            plain_audio: true,
+            airplay2: true,
+            owner_only: false,
+            sonos: false,
+            partner,
+        };
+        let partner = partner.map(|id| Box::new(device(id, None)));
+        Speaker::new(Kind::AirPlay { device: Box::new(device(id, partner)), fallback: None })
+    }
+
+    fn on(mut speaker: Speaker) -> Speaker {
+        speaker.state = State::Connecting(1);
+        speaker
+    }
+
+    fn ids(speakers: &[Speaker]) -> Vec<(&str, bool)> {
+        speakers.iter().map(|s| (s.id.as_str(), s.partner_id().is_some())).collect()
+    }
+
+    #[test]
+    fn a_homepod_on_by_itself_gives_way_to_its_pair() {
+        // Either half may have been the only one found before, or both by themselves.
+        for halves in [vec!["A"], vec!["B"], vec!["A", "B"]] {
+            let mut kept: Vec<Speaker> = halves.iter().map(|id| on(homepod(id, None))).collect();
+            kept.push(on(homepod("C", None)));
+            let replaced = add_found(&mut kept, vec![homepod("A", Some("B")), homepod("C", None)]);
+            assert_eq!(ids(&kept), [("airplay:C", false), ("airplay:A", true)]);
+            let replaced: Vec<_> = replaced.iter().map(|(pair, half)| (pair.as_str(), half.id.as_str())).collect();
+            let expected: Vec<String> = halves.iter().map(|id| format!("airplay:{id}")).collect();
+            assert_eq!(replaced, expected.iter().map(|id| ("airplay:A", id.as_str())).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_pair_thats_on_stays_when_a_search_misses_that_its_one() {
+        let mut kept = vec![on(homepod("A", Some("B")))];
+        let replaced = add_found(&mut kept, vec![homepod("A", None), homepod("B", None), homepod("C", None)]);
+        assert!(replaced.is_empty());
+        assert_eq!(ids(&kept), [("airplay:A", true), ("airplay:C", false)]);
+        // Found again as it is, it isn't restarted.
+        assert!(add_found(&mut kept, vec![homepod("A", Some("B"))]).is_empty());
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn a_speaker_is_found_again_when_the_list_changes() {
+        let listed = [homepod("C", None), homepod("A", Some("B"))];
+        assert_eq!(position(&listed, "airplay:C"), Some(0));
+        assert_eq!(position(&listed, "airplay:A"), Some(1));
+        // Joined to its pair since.
+        assert_eq!(position(&listed, "airplay:B"), Some(1));
+        assert_eq!(position(&listed, "airplay:D"), None);
+        // Listed by itself, that's the one meant.
+        assert_eq!(position(&[homepod("A", Some("B")), homepod("B", None)], "airplay:B"), Some(1));
+    }
+
+    #[test]
+    fn the_second_homepod_isnt_left_waiting_to_be_turned_on() {
+        let saved = |ids: &[&str]| ids.iter().map(|id| format!("airplay:{id}")).collect::<HashSet<_>>();
+        for before in [saved(&["A", "B", "D"]), saved(&["B", "D"])] {
+            let mut reconnect = before;
+            reconnect_as_pairs(&[homepod("A", Some("B"))], &mut reconnect);
+            assert_eq!(reconnect, saved(&["A", "D"]));
+        }
+        // Already on, so there's nothing to turn on.
+        let mut reconnect = saved(&["B", "D"]);
+        reconnect_as_pairs(&[on(homepod("A", Some("B")))], &mut reconnect);
+        assert_eq!(reconnect, saved(&["D"]));
+        // Not a pair, so both are turned on as before.
+        let mut reconnect = saved(&["A", "B"]);
+        reconnect_as_pairs(&[homepod("A", None), homepod("B", None)], &mut reconnect);
+        assert_eq!(reconnect, saved(&["A", "B"]));
+    }
+
+    #[test]
+    fn a_speaker_that_is_off_says_who_can_play_to_it() {
+        assert_eq!(limit(false, false, false), "");
+        assert_eq!(limit(false, true, false), ", password protected");
+        assert_eq!(limit(false, true, true), ", password saved");
+        // Some only ask for one when they're turned on.
+        assert_eq!(limit(false, false, true), ", password saved");
+        assert_eq!(limit(true, true, true), ", same Apple Account only");
+    }
+
+    #[test]
+    fn only_airplay_rows_mention_a_password() {
+        let speaker = Speaker::new(Kind::Local(Device { id: "id".into(), name: "Headphones".into() }));
+        assert_eq!(speaker.row(&SpeakerSettings::default(), true), "Headphones, this computer, off");
+    }
+
     #[test]
     fn this_computers_own_receiver_is_left_out() {
         let own = format!("uuid:own-{}", std::process::id());
@@ -496,6 +690,7 @@ mod tests {
             plain_audio: true,
             airplay2: true,
             owner_only: false,
+            partner: None,
             sonos: false,
         };
         let mut speaker = Speaker::new(Kind::AirPlay { device: Box::new(device), fallback: None });

@@ -35,10 +35,17 @@ fn main() {
     };
     println!("now playing: {}", track.describe());
     let _capture = Capture::start(source, std::sync::Arc::clone(&hub)).expect("couldn't capture");
-    let metadata = Metadata { title: track.title, artist: track.artist, album: track.album, artwork: track.artwork };
+    let metadata = Metadata {
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        artwork: track.artwork,
+        playing: track.playing,
+    };
     let started = Instant::now();
     // The speaker keeps its own volume.
-    let session = Session::start(&device, hub.tap(0), None, &metadata, password.as_deref()).expect("couldn't start");
+    let session =
+        Session::start(&device, hub.tap(0), None, &metadata, password.as_deref(), None).expect("couldn't start");
     println!(
         "AirPlay {} started after {:.1} s, at the speaker's own volume",
         session.version,
